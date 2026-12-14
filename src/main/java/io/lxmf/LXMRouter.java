@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -67,6 +68,9 @@ public class LXMRouter {
 
     public static final int    PR_PATH_TIMEOUT        = 10;
     public static final long   PN_STAMP_THROTTLE      = 180;
+
+    /** How long {@link #stop()} waits for a running job before saving state. */
+    private static final long  STOP_TIMEOUT_MS        = 5_000L;
 
     // Propagation transfer states
     public static final int PR_IDLE              = 0x00;
@@ -236,7 +240,10 @@ public class LXMRouter {
     private final ReentrantLock ticketFileLock         = new ReentrantLock();
     private final ReentrantLock stampGenLock           = new ReentrantLock();
 
-    private volatile boolean exitHandlerRunning = false;
+    private final AtomicBoolean exitHandlerRunning = new AtomicBoolean(false);
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private volatile Thread shutdownHook;
+    private volatile Thread jobLoopThread;
     private int processingCount = 0;
 
     private final Map<byte[], Object>  pendingDeferredStamps  = new ByteArrayMap<>();
@@ -281,7 +288,10 @@ public class LXMRouter {
 
         loadPersistedState();
 
-        Runtime.getRuntime().addShutdownHook(new Thread(this::exitHandler));
+        if (cfg.installShutdownHook) {
+            shutdownHook = new Thread(this::exitHandler, "lxmf-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+        }
         startJobLoop();
     }
 
@@ -304,6 +314,7 @@ public class LXMRouter {
         boolean  enforceStamps          = false;
         int      syncStrategy           = LXMPeer.STRATEGY_PERSISTENT;
         String   name                   = null;
+        boolean  installShutdownHook    = true;
 
         public Builder autopeer(boolean v)              { autopeer = v; return this; }
         public Builder autopeerMaxdepth(int v)          { autopeerMaxdepth = v; return this; }
@@ -321,6 +332,7 @@ public class LXMRouter {
         public Builder enforceStamps(boolean v)         { enforceStamps = v; return this; }
         public Builder syncStrategy(int v)              { syncStrategy = v; return this; }
         public Builder name(String v)                   { name = v; return this; }
+        public Builder installShutdownHook(boolean v)   { installShutdownHook = v; return this; }
     }
 
     // ── Public API ────────────────────────────────────────────────────────────
@@ -1695,9 +1707,9 @@ public class LXMRouter {
 
     private void startJobLoop() {
         Thread t = new Thread(() -> {
-            while (true) {
+            while (!stopped.get()) {
                 try {
-                    if (!exitHandlerRunning) jobs();
+                    if (!exitHandlerRunning.get()) jobs();
                 } catch (Exception e) {
                     RNS.log("An error occurred while running LXMRouter jobs: " + e.getMessage(), RNS.LOG_ERROR);
                 }
@@ -1706,6 +1718,7 @@ public class LXMRouter {
         });
         t.setDaemon(true);
         t.setName("LXMRouter-JobLoop");
+        jobLoopThread = t;
         t.start();
     }
 
@@ -2036,8 +2049,56 @@ public class LXMRouter {
 
     // ── Shutdown ──────────────────────────────────────────────────────────────
 
+    /**
+     * Stops the router: ends the job loop, saves the state that lives outside the
+     * message store (transient ids, stamp costs, tickets, propagation peers) and
+     * releases the JVM shutdown hook installed by the constructor.
+     * <p>
+     * Blocking: it waits up to {@value #STOP_TIMEOUT_MS} ms for a running job to
+     * finish before saving, so a caller on a UI thread should run it on a worker.
+     * Idempotent; a stopped router keeps its destinations but no longer processes
+     * outbound messages.
+     * <p>
+     * Closing links belongs to the transport layer: call {@code Reticulum.stop()}
+     * (which detaches the interfaces) after this method when the router is part of
+     * a node.
+     */
+    public void stop() {
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
+
+        Thread hook = shutdownHook;
+        shutdownHook = null;
+        if (hook != null) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException e) {
+                // The JVM is already shutting down and runs the hook itself.
+            }
+        }
+
+        Thread loop = jobLoopThread;
+        jobLoopThread = null;
+        if (loop != null && loop != Thread.currentThread()) {
+            loop.interrupt();
+            try {
+                loop.join(STOP_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (loop.isAlive()) {
+                RNS.log("LXMRouter job loop did not stop within " + STOP_TIMEOUT_MS + " ms", RNS.LOG_WARNING);
+            }
+        }
+
+        exitHandler();
+    }
+
     private void exitHandler() {
-        exitHandlerRunning = true;
+        if (!exitHandlerRunning.compareAndSet(false, true)) {
+            return;
+        }
         RNS.log("LXMRouter exiting, saving state...", RNS.LOG_NOTICE);
         saveLocallyDeliveredTransientIds();
         saveOutboundStampCosts();

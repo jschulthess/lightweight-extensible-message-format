@@ -16,10 +16,10 @@ public interface RNSLink {
     int ACTIVE  = 0x01;
     int CLOSED  = 0x02;
 
-    /** Resource acceptance strategies (mirror RNS.Link.ACCEPT_*). */
+    /** Resource acceptance strategies (mirror RNS.Link.ACCEPT_* and io.reticulum.resource.ResourceStrategy ordinals). */
     int RESOURCE_ACCEPT_NONE = 0x00;
-    int RESOURCE_ACCEPT_ALL  = 0x01;
-    int RESOURCE_ACCEPT_APP  = 0x02;
+    int RESOURCE_ACCEPT_APP  = 0x01;
+    int RESOURCE_ACCEPT_ALL  = 0x02;
 
     /** Current link status. */
     int getStatus();

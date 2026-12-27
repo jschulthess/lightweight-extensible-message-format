@@ -964,6 +964,8 @@ public class LXMRouter {
     }
 
     private void deliveryLinkEstablished(RNSLink link) {
+        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
+        link.setResourceCallback(advertisement -> true);
         link.setPacketCallback((data, pkt) -> {
             try {
                 LXMessage lxm = LXMessage.unpackFromBytes(data, LXMessage.DIRECT);
@@ -994,6 +996,8 @@ public class LXMRouter {
 
     private void propagationLinkEstablished(RNSLink link) {
         activePropagationLinks.add(link);
+        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
+        link.setResourceCallback(advertisement -> true);
         link.setPacketCallback((data, pkt) -> processInboundPropagation(data));
         link.setResourceStartCallback(resource ->
                 resource.setConcludedCallback(this::propagationResourceConcluded));

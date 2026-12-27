@@ -17,6 +17,7 @@ public final class StubDestination implements RNSDestination {
 
     private final RNSIdentity identity;
     private final int type;
+    private RNSLink underlyingLink;
 
     public StubDestination(RNSIdentity identity) {
         this(identity, SINGLE);
@@ -25,6 +26,11 @@ public final class StubDestination implements RNSDestination {
     public StubDestination(RNSIdentity identity, int type) {
         this.identity = identity;
         this.type = type;
+    }
+
+    public StubDestination withUnderlyingLink(RNSLink link) {
+        this.underlyingLink = link;
+        return this;
     }
 
     @Override
@@ -131,6 +137,6 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public RNSLink getUnderlyingLink() {
-        return null;
+        return underlyingLink;
     }
 }

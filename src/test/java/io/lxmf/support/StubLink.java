@@ -5,8 +5,10 @@ import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSLinkRequestReceipt;
 import io.lxmf.rns.RNSResource;
+import io.lxmf.rns.RNSResourceAdvertisement;
 
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** Minimal active {@link RNSLink} for unit tests; records nothing on the wire. */
 public final class StubLink implements RNSLink {
@@ -36,6 +38,31 @@ public final class StubLink implements RNSLink {
     @Override
     public double getEstablishmentRate() {
         return 0;
+    }
+
+    @Override
+    public void setResourceStrategy(int strategy) {
+        // Test stub: record the strategy so tests can assert ACCEPT_APP wiring.
+        lastResourceStrategy = strategy;
+    }
+
+    private int lastResourceStrategy = RNSLink.RESOURCE_ACCEPT_NONE;
+
+    /** Strategy last passed to {@link #setResourceStrategy(int)}; NONE before any call. */
+    public int getLastResourceStrategy() {
+        return lastResourceStrategy;
+    }
+
+    @Override
+    public void setResourceCallback(Function<RNSResourceAdvertisement, Boolean> callback) {
+        resourceCallback = callback;
+    }
+
+    private Function<RNSResourceAdvertisement, Boolean> resourceCallback;
+
+    /** Accept-callback last passed to {@link #setResourceCallback}; null before any call. */
+    public Function<RNSResourceAdvertisement, Boolean> getLastResourceCallback() {
+        return resourceCallback;
     }
 
     @Override

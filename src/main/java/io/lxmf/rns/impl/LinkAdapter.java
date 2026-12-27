@@ -124,12 +124,16 @@ public final class LinkAdapter implements RNSLink {
 
     @Override
     public void setResourceStrategy(int strategy) {
-        link.setResourceStrategy(io.reticulum.resource.ResourceStrategy.values()[strategy]);
+        io.reticulum.resource.ResourceStrategy[] values = io.reticulum.resource.ResourceStrategy.values();
+        if (strategy < 0 || strategy >= values.length) {
+            throw new IllegalArgumentException("resource strategy " + strategy + " is not a native ResourceStrategy ordinal");
+        }
+        link.setResourceStrategy(values[strategy]);
     }
 
     @Override
     public void setResourceCallback(Function<RNSResourceAdvertisement, Boolean> callback) {
-        link.setResourceCallback(ad -> callback.apply(new ResourceAdvertisementAdapter(ad)));
+        link.setResourceCallback(callback == null ? null : ad -> callback.apply(ad != null ? new ResourceAdvertisementAdapter(ad) : null));
     }
 
     @Override

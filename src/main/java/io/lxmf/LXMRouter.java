@@ -964,9 +964,9 @@ public class LXMRouter {
     }
 
     private void deliveryLinkEstablished(RNSLink link) {
-        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
-        link.setResourceCallback(advertisement -> true);
-        System.out.println("LXMF: delivery link established, resource strategy ACCEPT_APP");
+        // Order matters: the accept callback must be registered BEFORE the strategy flips to
+        // ACCEPT_APP, otherwise an inbound resource ad could observe ACCEPT_APP with a null
+        // callback and be dropped (native Link only consults the callback under ACCEPT_APP).
         link.setPacketCallback((data, pkt) -> {
             try {
                 LXMessage lxm = LXMessage.unpackFromBytes(data, LXMessage.DIRECT);
@@ -975,7 +975,6 @@ public class LXMRouter {
                 RNS.log("Could not process incoming link packet: " + e.getMessage(), RNS.LOG_ERROR);
             }
         });
-        // Register large-message resource handler
         link.setResourceStartCallback(resource -> {
             resource.setConcludedCallback(res -> {
                 if (res.getStatus() == RNSResource.COMPLETE) {
@@ -988,6 +987,9 @@ public class LXMRouter {
                 }
             });
         });
+        link.setResourceCallback(advertisement -> true);
+        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
+        System.out.println("LXMF: delivery link established, resource strategy ACCEPT_APP");
         directLinks.put(link.getLinkId(), link);
     }
 
@@ -997,11 +999,11 @@ public class LXMRouter {
 
     private void propagationLinkEstablished(RNSLink link) {
         activePropagationLinks.add(link);
-        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
-        link.setResourceCallback(advertisement -> true);
         link.setPacketCallback((data, pkt) -> processInboundPropagation(data));
         link.setResourceStartCallback(resource ->
                 resource.setConcludedCallback(this::propagationResourceConcluded));
+        link.setResourceCallback(advertisement -> true);
+        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
     }
 
     private void propagationResourceConcluded(RNSResource resource) {

@@ -966,6 +966,7 @@ public class LXMRouter {
     private void deliveryLinkEstablished(RNSLink link) {
         link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
         link.setResourceCallback(advertisement -> true);
+        System.out.println("LXMF: delivery link established, resource strategy ACCEPT_APP");
         link.setPacketCallback((data, pkt) -> {
             try {
                 LXMessage lxm = LXMessage.unpackFromBytes(data, LXMessage.DIRECT);

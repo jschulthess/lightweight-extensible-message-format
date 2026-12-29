@@ -2,6 +2,7 @@ package io.lxmf.rns;
 
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /**
  * Represents a reliable Reticulum link between two endpoints.
@@ -78,6 +79,12 @@ public interface RNSLink {
      * Register a callback fired when an inbound resource transfer starts on this link.
      */
     void setResourceStartCallback(ResourceStartCallback callback);
+
+    /**
+     * Accept inbound resources on this link if {@code sizeFilter} returns true for their data
+     * size in bytes. Links accept no resources until this has been called.
+     */
+    void acceptResources(LongPredicate sizeFilter);
 
     /**
      * Wrap this link as an {@link RNSDestination} so it can be used as a packet send target.

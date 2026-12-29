@@ -148,6 +148,18 @@ public class LXMRouter {
         StampCostEntry(double ts, Double cost) { this.timestamp = ts; this.cost = cost; }
     }
 
+    /** A ticket that lets its holder send messages without generating a stamp. */
+    public static final class Ticket {
+        /** Expiry time in seconds since the epoch. */
+        public final double expires;
+        public final byte[] value;
+
+        Ticket(double expires, byte[] value) {
+            this.expires = expires;
+            this.value   = value;
+        }
+    }
+
     // ── Instance state ────────────────────────────────────────────────────────
 
     private final RNSIdentity identity;
@@ -173,10 +185,10 @@ public class LXMRouter {
     private final List<byte[]> staticPeers;
 
     private final Map<byte[], StampCostEntry> outboundStampCosts = new ByteArrayMap<>();
-    /** available_tickets: { "outbound": {hash -> [expiry, ticket]}, "inbound": {hash -> {ticket -> [expiry]}}, ... } */
-    private final Map<byte[], long[]>   outboundTickets   = new ByteArrayMap<>();
-    private final Map<byte[], Map<byte[], long[]>> inboundTickets  = new ByteArrayMap<>();
-    private final Map<byte[], Long>      lastDeliveries    = new ByteArrayMap<>();
+    // Ticket state, guarded by ticketFileLock. Inbound maps destination to ticket to expiry.
+    private final Map<byte[], Ticket>              outboundTickets = new ByteArrayMap<>();
+    private final Map<byte[], Map<byte[], Double>> inboundTickets  = new ByteArrayMap<>();
+    private final Map<byte[], Double>              lastDeliveries  = new ByteArrayMap<>();
 
     private final Map<byte[], Double>   locallyDeliveredTransientIds = new ByteArrayMap<>();
     private final Map<byte[], Double>   locallyProcessedTransientIds = new ByteArrayMap<>();
@@ -239,7 +251,8 @@ public class LXMRouter {
     private volatile boolean exitHandlerRunning = false;
     private int processingCount = 0;
 
-    private final Map<byte[], Object>  pendingDeferredStamps  = new ByteArrayMap<>();
+    /** Messages waiting for stamp generation before they enter the outbound queue. */
+    private final List<LXMessage> pendingDeferredStamps = new ArrayList<>();
     // [transient_id, from_peer] pairs awaiting distribution to all other peers
     private final java.util.ArrayDeque<Object[]> peerDistributionQueue = new java.util.ArrayDeque<>();
 
@@ -381,11 +394,52 @@ public class LXMRouter {
         return true;
     }
 
-    /** Send an LXMessage. The message will be queued for delivery. */
+    /**
+     * Send an LXMessage. The message is queued for delivery, after generating the stamps that the
+     * recipient and propagation node require. Its failed callback is called if it can't be sent.
+     */
     public void sendMessage(LXMessage lxm) {
-        if (!lxm.isPacked()) lxm.pack();
+        byte[] destinationHash = lxm.getDestinationHash();
+
+        if (lxm.desiredMethod == LXMessage.PROPAGATED && outboundPropagationNode == null) {
+            RNS.log("No outbound propagation node configured, failing " + lxm, RNS.LOG_ERROR);
+            failMessage(lxm);
+            return;
+        }
+
+        if (lxm.stampCost == null) lxm.stampCost = getOutboundStampCost(destinationHash);
         lxm.state = LXMessage.OUTBOUND;
+
+        // With a ticket, creating the stamp takes no work
+        lxm.outboundTicket = getOutboundTicket(destinationHash);
+        if (lxm.outboundTicket != null || lxm.stampCost == null) lxm.deferStamp = false;
+
+        if (lxm.includeTicket) {
+            Ticket ticket = generateTicket(destinationHash);
+            if (ticket != null)
+                lxm.fields.put(LXMF.FIELD_TICKET, Arrays.asList(ticket.expires, ticket.value));
+        }
+
+        if (!lxm.isPacked()) lxm.pack();
+
+        if (lxm.deferStamp
+                || (lxm.desiredMethod == LXMessage.PROPAGATED && lxm.deferPropagationStamp)) {
+            synchronized (pendingDeferredStamps) { pendingDeferredStamps.add(lxm); }
+            startDaemon(this::processDeferredStamps, "lxmf-stamps");
+        } else {
+            enqueueOutbound(lxm);
+        }
+    }
+
+    private void enqueueOutbound(LXMessage lxm) {
         synchronized (pendingOutbound) { pendingOutbound.add(lxm); }
+        startDaemon(this::processOutbound, "lxmf-outbound");
+    }
+
+    private static void startDaemon(Runnable job, String name) {
+        Thread t = new Thread(job, name);
+        t.setDaemon(true);
+        t.start();
     }
 
     // ── Stamp cost management ─────────────────────────────────────────────────
@@ -407,57 +461,84 @@ public class LXMRouter {
     // ── Ticket management ─────────────────────────────────────────────────────
 
     public byte[] getOutboundTicket(byte[] destinationHash) {
-        long[] entry = outboundTickets.get(destinationHash);
-        if (entry != null && entry[0] > System.currentTimeMillis() / 1000L) {
-            return longToBytes(entry[1]);
-        }
-        return null;
+        Ticket ticket = validOutboundTicket(destinationHash);
+        return ticket != null ? ticket.value : null;
     }
 
     public Double getOutboundTicketExpiry(byte[] destinationHash) {
-        long[] entry = outboundTickets.get(destinationHash);
-        if (entry != null && entry[0] > System.currentTimeMillis() / 1000L) {
-            return (double) entry[0];
+        Ticket ticket = validOutboundTicket(destinationHash);
+        return ticket != null ? ticket.expires : null;
+    }
+
+    private Ticket validOutboundTicket(byte[] destinationHash) {
+        ticketFileLock.lock();
+        try {
+            Ticket ticket = outboundTickets.get(destinationHash);
+            return ticket != null && ticket.expires > System.currentTimeMillis() / 1000.0 ? ticket : null;
+        } finally {
+            ticketFileLock.unlock();
         }
-        return null;
     }
 
     public List<byte[]> getInboundTickets(byte[] destinationHash) {
-        long now = System.currentTimeMillis() / 1000L;
-        Map<byte[], long[]> tmap = inboundTickets.get(destinationHash);
-        if (tmap == null) return null;
+        double now = System.currentTimeMillis() / 1000.0;
         List<byte[]> valid = new ArrayList<>();
-        for (Map.Entry<byte[], long[]> e : tmap.entrySet()) {
-            if (now < e.getValue()[0]) valid.add(e.getKey());
+        ticketFileLock.lock();
+        try {
+            Map<byte[], Double> tickets = inboundTickets.get(destinationHash);
+            if (tickets == null) return null;
+            for (Map.Entry<byte[], Double> e : tickets.entrySet()) {
+                if (now < e.getValue()) valid.add(e.getKey());
+            }
+        } finally {
+            ticketFileLock.unlock();
         }
         return valid.isEmpty() ? null : valid;
     }
 
-    public long[] generateTicket(byte[] destinationHash, long expiry) {
-        long now = System.currentTimeMillis() / 1000L;
-        Long lastDelivery = lastDeliveries.get(destinationHash);
-        if (lastDelivery != null && (now - lastDelivery) < LXMessage.TICKET_INTERVAL) return null;
-
-        Map<byte[], long[]> tmap = inboundTickets.get(destinationHash);
-        if (tmap != null) {
-            for (Map.Entry<byte[], long[]> e : tmap.entrySet()) {
-                long validityLeft = e.getValue()[0] - now;
-                if (validityLeft > LXMessage.TICKET_RENEW) return new long[]{e.getValue()[0], 0L};
-            }
-        } else {
-            tmap = new ByteArrayMap<>();
-            inboundTickets.put(destinationHash, tmap);
-        }
-
-        long expires = now + expiry;
-        byte[] ticket = RNS.randomBytes(LXMessage.TICKET_LENGTH);
-        tmap.put(ticket, new long[]{expires});
-        saveAvailableTickets();
-        return new long[]{expires, 0L};
+    public Ticket generateTicket(byte[] destinationHash) {
+        return generateTicket(destinationHash, LXMessage.TICKET_EXPIRY);
     }
 
-    public void rememberTicket(byte[] destinationHash, long expiry, byte[] ticket) {
-        outboundTickets.put(destinationHash, new long[]{expiry, 0L});
+    /**
+     * Get a ticket that lets {@code destinationHash} reply without generating a stamp. Reuses an
+     * earlier ticket while it has enough validity left.
+     *
+     * @param expiry validity of a new ticket in seconds
+     * @return the ticket, or null if one was delivered to the destination recently
+     */
+    public Ticket generateTicket(byte[] destinationHash, long expiry) {
+        double now = System.currentTimeMillis() / 1000.0;
+        ticketFileLock.lock();
+        try {
+            Double lastDelivery = lastDeliveries.get(destinationHash);
+            if (lastDelivery != null && now - lastDelivery < LXMessage.TICKET_INTERVAL) return null;
+
+            Map<byte[], Double> tickets = inboundTickets.get(destinationHash);
+            if (tickets == null) {
+                tickets = new ByteArrayMap<>();
+                inboundTickets.put(destinationHash, tickets);
+            }
+            for (Map.Entry<byte[], Double> e : tickets.entrySet()) {
+                if (e.getValue() - now > LXMessage.TICKET_RENEW) return new Ticket(e.getValue(), e.getKey());
+            }
+
+            Ticket ticket = new Ticket(now + expiry, RNS.randomBytes(LXMessage.TICKET_LENGTH));
+            tickets.put(ticket.value, ticket.expires);
+            saveAvailableTickets();
+            return ticket;
+        } finally {
+            ticketFileLock.unlock();
+        }
+    }
+
+    public void rememberTicket(byte[] destinationHash, double expires, byte[] ticket) {
+        ticketFileLock.lock();
+        try {
+            outboundTickets.put(destinationHash, new Ticket(expires, ticket));
+        } finally {
+            ticketFileLock.unlock();
+        }
     }
 
     // ── Propagation node ──────────────────────────────────────────────────────
@@ -722,15 +803,36 @@ public class LXMRouter {
     // ── Propagation node management ───────────────────────────────────────────
 
     public void setOutboundPropagationNode(byte[] destinationHash) {
+        boolean changed = !Arrays.equals(outboundPropagationNode, destinationHash);
         outboundPropagationNode = destinationHash;
-        if (outboundPropagationLink != null &&
-                !Arrays.equals(outboundPropagationLink.getLinkId(), destinationHash)) {
+        if (outboundPropagationLink != null && changed) {
             outboundPropagationLink.teardown();
             outboundPropagationLink = null;
         }
     }
 
     public byte[] getOutboundPropagationNode() { return outboundPropagationNode; }
+
+    /**
+     * Get the stamp cost of the outbound propagation node from its last announce. Requests the
+     * node's path and waits for a response if no announce is known.
+     */
+    private Double getOutboundPropagationCost() {
+        byte[] node = outboundPropagationNode;
+        if (node == null) return null;
+        Double cost = LXMF.pnStampCostFromAppData(RNS.recallAppData(node));
+        if (cost == null) {
+            RNS.log("Stamp cost of propagation node " + RNS.prettyhexrep(node)
+                    + " is unknown, requesting path...", RNS.LOG_DEBUG);
+            RNS.requestPath(node);
+            long deadline = System.currentTimeMillis() + PATH_REQUEST_WAIT * 1000L;
+            while (cost == null && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(500); } catch (InterruptedException e) { return null; }
+                cost = LXMF.pnStampCostFromAppData(RNS.recallAppData(node));
+            }
+        }
+        return cost != null ? Math.max(0, Math.min(cost, StampCost.CAP)) : null;
+    }
 
     public void requestMessagesFromPropagationNode(RNSIdentity identity, int maxMessages) {
         if (maxMessages == 0) maxMessages = PR_ALL_MESSAGES;
@@ -807,7 +909,9 @@ public class LXMRouter {
     }
 
     public boolean hasMessage(byte[] transientId) {
-        return locallyDeliveredTransientIds.containsKey(transientId);
+        synchronized (locallyDeliveredTransientIds) {
+            return locallyDeliveredTransientIds.containsKey(transientId);
+        }
     }
 
     public void cancelPropagationNodeRequests() {
@@ -952,14 +1056,8 @@ public class LXMRouter {
     }
 
     private void deliveryLinkEstablished(RNSLink link) {
-        link.setPacketCallback((data, pkt) -> {
-            try {
-                LXMessage lxm = LXMessage.unpackFromBytes(data, LXMessage.DIRECT);
-                processInboundMessage(lxm, pkt);
-            } catch (Exception e) {
-                RNS.log("Could not process incoming link packet: " + e.getMessage(), RNS.LOG_ERROR);
-            }
-        });
+        link.setPacketCallback(this::deliveryPacket);
+        link.acceptResources(size -> size <= deliveryPerTransferLimit * 1000L);
         // Register large-message resource handler
         link.setResourceStartCallback(resource -> {
             resource.setConcludedCallback(res -> {
@@ -1086,7 +1184,7 @@ public class LXMRouter {
         List<byte[]> wantedIds = new ArrayList<>();
         for (byte[] tid : transientIds) {
             if (!hasPropagationEntry(tid)
-                    && !locallyDeliveredTransientIds.containsKey(tid)
+                    && !hasMessage(tid)
                     && !locallyProcessedTransientIds.containsKey(tid)) {
                 wantedIds.add(tid);
             }
@@ -1192,11 +1290,8 @@ public class LXMRouter {
 
     private void processInboundMessage(LXMessage lxm, Object context) {
         if (lxm == null) return;
-        if (containsId(ignoredList, lxm.getDestinationHash())) return;
-
-        // Duplicate check
-        if (lxm.transientId != null && locallyDeliveredTransientIds.containsKey(lxm.transientId)) {
-            RNS.log("Ignored already received message from " + RNS.prettyhexrep(lxm.getSourceHash()), RNS.LOG_DEBUG);
+        if (containsId(ignoredList, lxm.getSourceHash())) {
+            RNS.log("Ignored message from " + RNS.prettyhexrep(lxm.getSourceHash()), RNS.LOG_DEBUG);
             return;
         }
 
@@ -1209,8 +1304,9 @@ public class LXMRouter {
                 if (te.size() > 1) {
                     double expires = te.get(0) instanceof Number ? ((Number) te.get(0)).doubleValue() : 0;
                     Object rawTicket = te.get(1);
-                    if (System.currentTimeMillis() / 1000.0 < expires && rawTicket instanceof byte[]) {
-                        rememberTicket(lxm.getSourceHash(), (long) expires, (byte[]) rawTicket);
+                    if (System.currentTimeMillis() / 1000.0 < expires && rawTicket instanceof byte[]
+                            && ((byte[]) rawTicket).length == LXMessage.TICKET_LENGTH) {
+                        rememberTicket(lxm.getSourceHash(), expires, (byte[]) rawTicket);
                         new Thread(this::saveAvailableTickets).start();
                     }
                 }
@@ -1236,6 +1332,15 @@ public class LXMRouter {
             }
         }
 
+        // Senders retry when a proof is lost, so the same message can arrive more than once
+        synchronized (locallyDeliveredTransientIds) {
+            if (locallyDeliveredTransientIds.containsKey(lxm.hash)) {
+                RNS.log("Ignored already received message from " + RNS.prettyhexrep(lxm.getSourceHash()), RNS.LOG_DEBUG);
+                return;
+            }
+            locallyDeliveredTransientIds.put(lxm.hash, System.currentTimeMillis() / 1000.0);
+        }
+
         // Tag transport encryption type
         int destType = lxm.getMethod();
         if (destType == LXMessage.OPPORTUNISTIC) {
@@ -1255,9 +1360,6 @@ public class LXMRouter {
         }
 
         lxm.state = LXMessage.DELIVERED;
-        if (lxm.transientId != null) {
-            locallyDeliveredTransientIds.put(lxm.transientId, System.currentTimeMillis() / 1000.0);
-        }
     }
 
     /**
@@ -1320,7 +1422,9 @@ public class LXMRouter {
                     if (lxm != null) {
                         if (ratchetId != null) lxm.ratchetId = ratchetId;
                         processInboundMessage(lxm, null);
-                        locallyDeliveredTransientIds.put(transientId, System.currentTimeMillis() / 1000.0);
+                        synchronized (locallyDeliveredTransientIds) {
+                            locallyDeliveredTransientIds.put(transientId, System.currentTimeMillis() / 1000.0);
+                        }
                     }
                 }
                 return true;
@@ -1377,7 +1481,7 @@ public class LXMRouter {
         RNS.log(lxm + " failed to send", RNS.LOG_DEBUG);
         lxm.progress = 0.0;
         synchronized (pendingOutbound) { pendingOutbound.remove(lxm); }
-        failedOutbound.add(lxm);
+        synchronized (failedOutbound) { failedOutbound.add(lxm); }
         if (lxm.state != LXMessage.REJECTED) lxm.state = LXMessage.FAILED;
         if (lxm.failedCallback != null) lxm.failedCallback.accept(lxm);
     }
@@ -1513,6 +1617,8 @@ public class LXMRouter {
                     if (lxm.state == LXMessage.DELIVERED) {
                         RNS.log("Delivery has occurred for " + lxm + ", removing from queue", RNS.LOG_DEBUG);
                         synchronized (pendingOutbound) { pendingOutbound.remove(lxm); }
+                        if (lxm.includeTicket && lxm.fields.containsKey(LXMF.FIELD_TICKET))
+                            markTicketDelivered(lxm.getDestinationHash());
 
                     } else if (lxm.method == LXMessage.PROPAGATED && lxm.state == LXMessage.SENT) {
                         RNS.log("Propagation has occurred for " + lxm + ", removing from queue", RNS.LOG_DEBUG);
@@ -1539,14 +1645,27 @@ public class LXMRouter {
         }
     }
 
+    private void markTicketDelivered(byte[] destinationHash) {
+        ticketFileLock.lock();
+        try {
+            lastDeliveries.put(destinationHash, System.currentTimeMillis() / 1000.0);
+            saveAvailableTickets();
+        } finally {
+            ticketFileLock.unlock();
+        }
+    }
+
+    private void transmit(LXMessage lxm) {
+        try {
+            lxm.send();
+        } catch (Exception e) {
+            RNS.log("Error while sending " + lxm + ": " + e.getMessage(), RNS.LOG_ERROR);
+            failMessage(lxm);
+        }
+    }
+
     private void processOutboundMessage(LXMessage lxm) {
         double now = System.currentTimeMillis() / 1000.0;
-
-        // Refresh stamp cost and ticket for this destination
-        Double outboundStampCost = getOutboundStampCost(lxm.getDestinationHash());
-        if (outboundStampCost != null) lxm.stampCost = outboundStampCost;
-        byte[] ticket = getOutboundTicket(lxm.getDestinationHash());
-        if (ticket != null) lxm.outboundTicket = ticket;
 
         if (lxm.method == LXMessage.OPPORTUNISTIC) {
             if (lxm.deliveryAttempts <= MAX_DELIVERY_ATTEMPTS) {
@@ -1561,7 +1680,7 @@ public class LXMRouter {
                     lxm.deliveryAttempts++;
                     lxm.nextDeliveryAttempt = now + DELIVERY_RETRY_WAIT;
                     RNS.log("Opportunistic attempt " + lxm.deliveryAttempts + " for " + lxm, RNS.LOG_DEBUG);
-                    lxm.send();
+                    transmit(lxm);
                 }
             } else {
                 RNS.log("Max delivery attempts for opportunistic " + lxm, RNS.LOG_DEBUG);
@@ -1579,10 +1698,10 @@ public class LXMRouter {
                 if (activeLink != null) {
                     if (activeLink.getStatus() == RNSLink.ACTIVE) {
                         if (lxm.progress < 0.05) lxm.progress = 0.05;
-                        if (lxm.state != LXMessage.SENDING) {
+                        if (lxm.state == LXMessage.OUTBOUND) {
                             RNS.log("Sending " + lxm + " over direct link", RNS.LOG_DEBUG);
                             lxm.setDeliveryDestination(activeLink.asDestination());
-                            lxm.send();
+                            transmit(lxm);
                         }
                     } else if (activeLink.getStatus() == RNSLink.CLOSED) {
                         directLinks.remove(destHash);
@@ -1629,11 +1748,11 @@ public class LXMRouter {
             if (lxm.deliveryAttempts <= MAX_DELIVERY_ATTEMPTS) {
                 if (outboundPropagationLink != null) {
                     if (outboundPropagationLink.getStatus() == RNSLink.ACTIVE) {
-                        if (lxm.state != LXMessage.SENDING) {
+                        if (lxm.state == LXMessage.OUTBOUND) {
                             RNS.log("Starting propagation transfer of " + lxm
                                     + " via " + RNS.prettyhexrep(outboundPropagationNode), RNS.LOG_DEBUG);
                             lxm.setDeliveryDestination(outboundPropagationLink.asDestination());
-                            lxm.send();
+                            transmit(lxm);
                         }
                     } else if (outboundPropagationLink.getStatus() == RNSLink.CLOSED) {
                         outboundPropagationLink = null;
@@ -1670,25 +1789,59 @@ public class LXMRouter {
 
     // ── Deferred stamps ───────────────────────────────────────────────────────
 
+    /** Generate stamps for waiting messages, then move them to the outbound queue. */
     public void processDeferredStamps() {
-        List<LXMessage> messages;
-        synchronized (pendingOutbound) { messages = new ArrayList<>(pendingOutbound); }
-        for (LXMessage lxm : messages) {
-            if (lxm.deferStamp && lxm.stampCost != null && lxm.stamp == null
-                    && !lxm.deferredStampGenerating) {
-                lxm.deferredStampGenerating = true;
-                stampGenLock.lock();
+        if (!stampGenLock.tryLock()) return;
+        try {
+            while (true) {
+                LXMessage lxm;
+                synchronized (pendingDeferredStamps) {
+                    if (pendingDeferredStamps.isEmpty()) return;
+                    lxm = pendingDeferredStamps.get(0);
+                }
+
+                boolean stamped = false;
                 try {
-                    lxm.stamp = lxm.getStamp();
-                    if (lxm.stamp != null) {
-                        lxm.pack(true);
-                    }
-                } finally {
-                    stampGenLock.unlock();
-                    lxm.deferredStampGenerating = false;
+                    stamped = lxm.state != LXMessage.CANCELLED && generateStamps(lxm);
+                } catch (Exception e) {
+                    RNS.log("Error while generating stamps for " + lxm + ": " + e.getMessage(), RNS.LOG_ERROR);
+                }
+                synchronized (pendingDeferredStamps) { pendingDeferredStamps.remove(lxm); }
+
+                if (lxm.state == LXMessage.CANCELLED) {
+                    if (lxm.failedCallback != null) lxm.failedCallback.accept(lxm);
+                } else if (stamped) {
+                    enqueueOutbound(lxm);
+                } else {
+                    failMessage(lxm);
                 }
             }
+        } finally {
+            stampGenLock.unlock();
         }
+    }
+
+    private boolean generateStamps(LXMessage lxm) {
+        if (lxm.deferStamp) {
+            lxm.stamp = lxm.getStamp();
+            if (lxm.stamp == null) return false;
+            lxm.deferStamp = false;
+            lxm.pack(true);
+        }
+
+        if (lxm.desiredMethod == LXMessage.PROPAGATED && lxm.propagationStamp == null) {
+            Double cost = getOutboundPropagationCost();
+            if (cost == null) {
+                RNS.log("Stamp cost of the propagation node is unavailable, cannot send " + lxm, RNS.LOG_ERROR);
+                return false;
+            }
+            if (lxm.getPropagationStamp(cost) == null) return false;
+            lxm.deferPropagationStamp = false;
+            // The stamp is bound to the encrypted data, so repack without encrypting again
+            lxm.packed = null;
+            lxm.pack();
+        }
+        return true;
     }
 
     // ── Job loop ──────────────────────────────────────────────────────────────
@@ -1753,13 +1906,25 @@ public class LXMRouter {
             activePropagationLinks.remove(link);
             link.teardown();
         }
+
+        if (outboundPropagationLink != null && outboundPropagationLink.getStatus() == RNSLink.CLOSED) {
+            outboundPropagationLink = null;
+            Integer failure = null;
+            if (propagationTransferState < PR_LINK_ESTABLISHED)  failure = PR_LINK_FAILED;
+            else if (propagationTransferState < PR_COMPLETE)     failure = PR_TRANSFER_FAILED;
+            // An idle client used the link for sending only, which is not a failed sync
+            if (propagationTransferState == PR_IDLE)             failure = null;
+            acknowledgeSync(false, failure);
+        }
     }
 
     // ── Cache cleanup ─────────────────────────────────────────────────────────
 
     private void cleanTransientIdCaches() {
         long now = System.currentTimeMillis() / 1000L;
-        locallyDeliveredTransientIds.entrySet().removeIf(e -> now > e.getValue() + MESSAGE_EXPIRY * 6);
+        synchronized (locallyDeliveredTransientIds) {
+            locallyDeliveredTransientIds.entrySet().removeIf(e -> now > e.getValue() + MESSAGE_EXPIRY * 6);
+        }
         locallyProcessedTransientIds.entrySet().removeIf(e -> now > e.getValue() + MESSAGE_EXPIRY * 6);
     }
 
@@ -1835,7 +2000,38 @@ public class LXMRouter {
     private void loadAvailableTickets() {
         File f = new File(storagePath + "/available_tickets");
         if (!f.exists()) return;
-        // Simplified ticket loading
+        ticketFileLock.lock();
+        try (MessageUnpacker up = MessagePack.newDefaultUnpacker(Files.readAllBytes(f.toPath()))) {
+            Map<?, ?> stored = (Map<?, ?>) LXMessage.unpackAnyValue(up);
+            double now = System.currentTimeMillis() / 1000.0;
+
+            for (Map.Entry<?, ?> e : section(stored, "outbound").entrySet()) {
+                List<?> entry = (List<?>) e.getValue();
+                double expires = ((Number) entry.get(0)).doubleValue();
+                if (now < expires)
+                    outboundTickets.put((byte[]) e.getKey(), new Ticket(expires, (byte[]) entry.get(1)));
+            }
+            for (Map.Entry<?, ?> e : section(stored, "inbound").entrySet()) {
+                Map<byte[], Double> tickets = new ByteArrayMap<>();
+                for (Map.Entry<?, ?> t : ((Map<?, ?>) e.getValue()).entrySet()) {
+                    double expires = ((Number) ((List<?>) t.getValue()).get(0)).doubleValue();
+                    if (now < expires + LXMessage.TICKET_GRACE) tickets.put((byte[]) t.getKey(), expires);
+                }
+                if (!tickets.isEmpty()) inboundTickets.put((byte[]) e.getKey(), tickets);
+            }
+            for (Map.Entry<?, ?> e : section(stored, "last_deliveries").entrySet()) {
+                lastDeliveries.put((byte[]) e.getKey(), ((Number) e.getValue()).doubleValue());
+            }
+        } catch (Exception e) {
+            RNS.log("Could not load available tickets: " + e.getMessage(), RNS.LOG_ERROR);
+        } finally {
+            ticketFileLock.unlock();
+        }
+    }
+
+    private static Map<?, ?> section(Map<?, ?> stored, String key) {
+        Object section = stored.get(key);
+        return section instanceof Map ? (Map<?, ?>) section : new LinkedHashMap<>();
     }
 
     private void loadPeers() {
@@ -1916,18 +2112,40 @@ public class LXMRouter {
         }
     }
 
+    /** Save tickets in the format of the Python reference. */
     private void saveAvailableTickets() {
         ticketFileLock.lock();
-        try { /* simplified */ } finally { ticketFileLock.unlock(); }
+        try {
+            Map<byte[], Object> outbound = new LinkedHashMap<>();
+            outboundTickets.forEach((hash, t) -> outbound.put(hash, Arrays.asList(t.expires, t.value)));
+            Map<byte[], Object> inbound = new LinkedHashMap<>();
+            inboundTickets.forEach((hash, tickets) -> {
+                Map<byte[], Object> entries = new LinkedHashMap<>();
+                tickets.forEach((ticket, expires) -> entries.put(ticket, Arrays.asList(expires)));
+                inbound.put(hash, entries);
+            });
+            Map<String, Object> stored = new LinkedHashMap<>();
+            stored.put("outbound", outbound);
+            stored.put("inbound", inbound);
+            stored.put("last_deliveries", lastDeliveries);
+
+            MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
+            LXMessage.packAnyValue(packer, stored);
+            try (FileOutputStream fos = new FileOutputStream(storagePath + "/available_tickets")) {
+                fos.write(packer.toByteArray());
+            }
+        } catch (Exception e) {
+            RNS.log("Could not save available tickets: " + e.getMessage(), RNS.LOG_ERROR);
+        } finally {
+            ticketFileLock.unlock();
+        }
     }
 
     public void saveLocallyDeliveredTransientIds() {
         try {
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
-            packer.packMapHeader(locallyDeliveredTransientIds.size());
-            for (Map.Entry<byte[], Double> e : locallyDeliveredTransientIds.entrySet()) {
-                packer.packBinaryHeader(e.getKey().length); packer.writePayload(e.getKey());
-                packer.packDouble(e.getValue());
+            synchronized (locallyDeliveredTransientIds) {
+                LXMessage.packAnyValue(packer, locallyDeliveredTransientIds);
             }
             try (FileOutputStream fos = new FileOutputStream(storagePath + "/local_deliveries")) {
                 fos.write(packer.toByteArray());
@@ -2072,12 +2290,6 @@ public class LXMRouter {
                     + Character.digit(hex.charAt(i + 1), 16));
         }
         return data;
-    }
-
-    private static byte[] longToBytes(long v) {
-        byte[] b = new byte[8];
-        for (int i = 7; i >= 0; i--) { b[i] = (byte)(v & 0xFF); v >>= 8; }
-        return b;
     }
 
     /** Wrap an RNSLink into an RNSDestination stub for delivery. */

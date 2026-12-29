@@ -17,6 +17,11 @@ public final class StubDestination implements RNSDestination {
 
     private String displayName;
     private Double stampCost;
+    private RNSLink link;
+
+    /** Callbacks registered by the code under test; invoke them to simulate inbound traffic. */
+    public PacketCallback packetCallback;
+    public Consumer<RNSLink> linkEstablishedCallback;
 
     private final RNSIdentity identity;
     private final int type;
@@ -30,9 +35,15 @@ public final class StubDestination implements RNSDestination {
         this.type = type;
     }
 
+    /** A destination that sends over {@code link}. */
+    StubDestination(RNSLink link) {
+        this(null, LINK);
+        this.link = link;
+    }
+
     @Override
     public byte[] getHash() {
-        return identity.getHash();
+        return link != null ? link.getLinkId() : identity.getHash();
     }
 
     @Override
@@ -98,12 +109,12 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public void setPacketCallback(PacketCallback callback) {
-        // no-op
+        packetCallback = callback;
     }
 
     @Override
     public void setLinkEstablishedCallback(Consumer<RNSLink> callback) {
-        // no-op
+        linkEstablishedCallback = callback;
     }
 
     @Override
@@ -129,11 +140,11 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public byte[] getLinkId() {
-        return null;
+        return link != null ? link.getLinkId() : null;
     }
 
     @Override
     public RNSLink getUnderlyingLink() {
-        return null;
+        return link;
     }
 }

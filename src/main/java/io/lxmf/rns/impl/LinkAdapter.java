@@ -8,11 +8,18 @@ import io.lxmf.rns.RNSResource;
 import io.reticulum.link.Link;
 import io.reticulum.link.LinkStatus;
 import io.reticulum.resource.Resource;
+import io.reticulum.resource.ResourceStrategy;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /** Wraps a native {@link Link} as an {@link RNSLink}. */
 public final class LinkAdapter implements RNSLink {
+
+    /** RESPONSE_MAX_GRACE_TIME * 1.125 in the Python reference. */
+    private static final long RESPONSE_GRACE_MS = 11_250;
 
     private final Link link;
 
@@ -45,7 +52,9 @@ public final class LinkAdapter implements RNSLink {
 
     @Override
     public double noDataFor() {
-        return (double) link.noDataFor();
+        // The native noDataFor() is in milliseconds and fails before the link has carried data
+        Instant since = link.getLastData() != null ? link.getLastData() : link.getActivatedAt();
+        return since != null ? Duration.between(since, Instant.now()).toMillis() / 1000.0 : 0;
     }
 
     @Override
@@ -90,7 +99,9 @@ public final class LinkAdapter implements RNSLink {
         Consumer<io.reticulum.link.RequestReceipt> nativeProgress = progressCallback != null
                 ? r -> progressCallback.accept(new RequestReceiptAdapter(r)) : null;
 
-        link.request(path, encoded, nativeResponse, nativeFailed, nativeProgress, null);
+        // The native default for a null timeout throws, so apply the reference's default here
+        long timeout = link.getRtt() * link.getTrafficTimeoutFactor() + RESPONSE_GRACE_MS;
+        link.request(path, encoded, nativeResponse, nativeFailed, nativeProgress, timeout);
     }
 
     @Override
@@ -117,6 +128,12 @@ public final class LinkAdapter implements RNSLink {
     public void setResourceStartCallback(ResourceStartCallback callback) {
         link.setResourceStartedCallback(resource ->
                 callback.onResourceStart(new ResourceAdapter(resource)));
+    }
+
+    @Override
+    public void acceptResources(LongPredicate sizeFilter) {
+        link.setResourceStrategy(ResourceStrategy.ACCEPT_APP);
+        link.setResourceCallback(advertisement -> sizeFilter.test(advertisement.getDataSize()));
     }
 
     @Override

@@ -3,6 +3,7 @@ package io.lxmf.rns.impl;
 import io.lxmf.rns.RNSDestination;
 import io.lxmf.rns.RNSPacketReceipt;
 import io.reticulum.packet.PacketReceipt;
+import io.reticulum.packet.PacketReceiptStatus;
 
 import java.util.function.Consumer;
 
@@ -18,6 +19,8 @@ public final class PacketReceiptAdapter implements RNSPacketReceipt {
     @Override
     public void setDeliveryCallback(Consumer<RNSPacketReceipt> callback) {
         receipt.setDeliveryCallback(r -> callback.accept(new PacketReceiptAdapter(r)));
+        // The proof may have arrived before the callback was registered
+        if (receipt.getStatus() == PacketReceiptStatus.DELIVERED) callback.accept(this);
     }
 
     @Override

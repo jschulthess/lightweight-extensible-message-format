@@ -159,8 +159,6 @@ public class LXMessage {
     public boolean transportEncrypted     = false;
     public String  transportEncryption;
 
-    public boolean deferredStampGenerating = false;
-
     private RNSDestination deliveryDestination;
     private Consumer<LXMessage> deliveryCallback;
     private byte[]              pnEncryptedData;
@@ -491,7 +489,8 @@ public class LXMessage {
                     receipt.setTimeoutCallback(r -> linkPacketTimedOut(r));
                     this.progress = 0.50;
                 } else {
-                    if (deliveryDestination != null) deliveryDestination.identify(null);
+                    closeDeliveryLink(deliveryDestination);
+                    this.state = OUTBOUND;
                 }
             } else {
                 asResource();
@@ -508,7 +507,8 @@ public class LXMessage {
                     receipt.setTimeoutCallback(r -> linkPacketTimedOut(r));
                     this.progress = 0.50;
                 } else {
-                    deliveryDestination.identify(null);
+                    closeDeliveryLink(deliveryDestination);
+                    this.state = OUTBOUND;
                 }
             } else {
                 asResource();
@@ -671,6 +671,7 @@ public class LXMessage {
         msg.signature   = sig;
         msg.stamp       = stamp;
         msg.incoming    = true;
+        msg.method      = dm;
         msg.timestamp   = timestamp;
         msg.packed      = lxmfBytes;
         msg.packedSize  = lxmfBytes.length;
@@ -810,22 +811,29 @@ public class LXMessage {
         if (deliveryDestination == null)
             throw new IllegalStateException("Cannot synthesize resource before delivery destination is known");
 
+        RNSLink link = deliveryDestination.getUnderlyingLink();
+        if (link == null || link.getStatus() != RNSLink.ACTIVE)
+            throw new IllegalStateException("Cannot synthesize resource without an active link");
+
         byte[] data = (method == DIRECT) ? packed : propagationPacked;
-        Consumer<RNSResource> cb = (method == DIRECT)
-                ? res -> { if (res.getStatus() == RNSResource.COMPLETE) markDelivered();
-                           else if (res.getStatus() == RNSResource.REJECTED) state = REJECTED;
-                           else { if (state != CANCELLED) state = OUTBOUND; } }
-                : res -> { if (res.getStatus() == RNSResource.COMPLETE) markPropagated();
-                           else { if (state != CANCELLED) state = OUTBOUND; } };
+        Consumer<RNSResource> cb = res -> {
+            if (res.getStatus() == RNSResource.COMPLETE) {
+                if (method == DIRECT) markDelivered(); else markPropagated();
+            } else if (method == DIRECT && res.getStatus() == RNSResource.REJECTED) {
+                state = REJECTED;
+            } else if (state != CANCELLED) {
+                link.teardown();
+                state = OUTBOUND;
+            }
+        };
 
         Consumer<RNSResource> progressCb = res -> progress = 0.10 + res.getProgress() * 0.90;
 
-        // deliveryDestination for resources must be a link — cast via the Link API
-        return RNS.createResource(data, null /* link obtained from deliveryDestination */,
-                                  cb, progressCb, autoCompress);
+        return RNS.createResource(data, link, cb, progressCb, autoCompress);
     }
 
     private void markDelivered() {
+        if (state == DELIVERED) return;
         RNS.log("Received delivery notification for " + this, RNS.LOG_DEBUG);
         this.state    = DELIVERED;
         this.progress = 1.0;
@@ -833,6 +841,7 @@ public class LXMessage {
     }
 
     private void markPropagated() {
+        if (state == SENT) return;
         RNS.log("Received propagation success notification for " + this, RNS.LOG_DEBUG);
         this.state    = SENT;
         this.progress = 1.0;
@@ -847,10 +856,14 @@ public class LXMessage {
 
     private void linkPacketTimedOut(RNSPacketReceipt receipt) {
         if (state != CANCELLED) {
-            if (receipt != null && receipt.getDestination() != null)
-                receipt.getDestination().identify(null);
+            if (receipt != null) closeDeliveryLink(receipt.getDestination());
             this.state = OUTBOUND;
         }
+    }
+
+    private static void closeDeliveryLink(RNSDestination linkDestination) {
+        RNSLink link = linkDestination != null ? linkDestination.getUnderlyingLink() : null;
+        if (link != null) link.teardown();
     }
 
     private void fireDeliveryCallback() {

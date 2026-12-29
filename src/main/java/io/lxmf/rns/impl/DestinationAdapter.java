@@ -32,7 +32,7 @@ public final class DestinationAdapter implements RNSDestination {
     private final Destination destination;
     private Supplier<byte[]> appDataSupplier;
     private String displayName;
-    private Integer stampCost;
+    private Double stampCost;
 
     public DestinationAdapter(Destination destination) {
         this.destination = destination;
@@ -115,12 +115,12 @@ public final class DestinationAdapter implements RNSDestination {
     }
 
     @Override
-    public Integer getStampCost() {
+    public Double getStampCost() {
         return stampCost;
     }
 
     @Override
-    public void setStampCost(Integer cost) {
+    public void setStampCost(Double cost) {
         this.stampCost = cost;
     }
 

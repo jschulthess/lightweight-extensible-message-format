@@ -83,9 +83,9 @@ public class LXMPeer {
 
     public Double   propagationTransferLimit;
     public Integer  propagationSyncLimit;
-    public Integer  propagationStampCost;
-    public Integer  propagationStampCostFlexibility;
-    public Integer  peeringCost;
+    public Double   propagationStampCost;
+    public Double   propagationStampCostFlexibility;
+    public Double   peeringCost;
     public int      syncStrategy;
 
     /** [stamp_bytes, value] or null. */
@@ -144,7 +144,7 @@ public class LXMPeer {
     public boolean peeringKeyReady() {
         if (peeringCost == null) return false;
         if (peeringKey != null && peeringKey.length == 2) {
-            int value = (int) peeringKey[1];
+            double value = peeringKeyValue();
             if (value >= peeringCost) return true;
             RNS.log("Peering key value mismatch for " + this + ". Scheduling regeneration...", RNS.LOG_WARNING);
             peeringKey = null;
@@ -152,8 +152,8 @@ public class LXMPeer {
         return false;
     }
 
-    public Integer peeringKeyValue() {
-        if (peeringKey != null && peeringKey.length == 2) return (int) peeringKey[1];
+    public Double peeringKeyValue() {
+        if (peeringKey != null && peeringKey.length == 2) return ((Number) peeringKey[1]).doubleValue();
         return null;
     }
 
@@ -268,7 +268,7 @@ public class LXMPeer {
             lastHeard = System.currentTimeMillis() / 1000.0;
             syncBackoff = 0;
 
-            int minAcceptedCost = Math.min(0,
+            double minAcceptedCost = Math.max(0,
                     propagationStampCost - propagationStampCostFlexibility);
 
             RNS.log("Sync link to peer " + RNS.prettyhexrep(destinationHash) + " ready, preparing offer...", RNS.LOG_DEBUG);
@@ -280,7 +280,7 @@ public class LXMPeer {
 
             for (byte[] tid : unhandled) {
                 if (router.hasPropagationEntry(tid)) {
-                    Integer sv = router.getStampValue(tid);
+                    Double sv = router.getStampValue(tid);
                     if (sv != null && sv < minAcceptedCost) lowValueIds.add(tid);
                     else entries.add(new UnhandledEntry(tid, router.getWeight(tid), router.getSize(tid)));
                 } else {
@@ -609,7 +609,7 @@ public class LXMPeer {
             packEntry(packer, "last_heard",        lastHeard);
             packEntry(packer, "sync_strategy",     syncStrategy);
 
-            // peering_key: nil or 2-element array [stamp:bytes, value:long]
+            // peering_key: nil or 2-element array [stamp:bytes, value:double]
             packer.packString("peering_key");
             if (peeringKey == null) {
                 packer.packNil();
@@ -617,30 +617,11 @@ public class LXMPeer {
                 packer.packArrayHeader(2);
                 byte[] stamp = (byte[]) peeringKey[0];
                 packer.packBinaryHeader(stamp.length); packer.writePayload(stamp);
-                long val = peeringKey[1] instanceof Number ? ((Number) peeringKey[1]).longValue() : 0L;
-                packer.packLong(val);
+                packer.packDouble(peeringKeyValue());
             }
 
-            // metadata: nil or map of int→bytes
             packer.packString("metadata");
-            if (metadata == null) {
-                packer.packNil();
-            } else {
-                packer.packMapHeader(metadata.size());
-                for (Map.Entry<Integer, Object> e : metadata.entrySet()) {
-                    packer.packInt(e.getKey());
-                    Object v = e.getValue();
-                    if (v instanceof byte[]) {
-                        byte[] b = (byte[]) v;
-                        packer.packBinaryHeader(b.length); packer.writePayload(b);
-                    } else if (v == null) {
-                        packer.packNil();
-                    } else {
-                        String s = v.toString();
-                        packer.packString(s);
-                    }
-                }
-            }
+            LXMessage.packAnyValue(packer, metadata);
 
             packEntry(packer, "link_establishment_rate", linkEstablishmentRate);
             packEntry(packer, "sync_transfer_rate",       syncTransferRate);
@@ -651,9 +632,9 @@ public class LXMPeer {
             else packer.packDouble(propagationTransferLimit);
 
             packEntryNullableInt(packer, "propagation_sync_limit",             propagationSyncLimit);
-            packEntryNullableInt(packer, "propagation_stamp_cost",             propagationStampCost);
-            packEntryNullableInt(packer, "propagation_stamp_cost_flexibility", propagationStampCostFlexibility);
-            packEntryNullableInt(packer, "peering_cost",                       peeringCost);
+            packer.packString("propagation_stamp_cost"); LXMessage.packAnyValue(packer, propagationStampCost);
+            packer.packString("propagation_stamp_cost_flexibility"); LXMessage.packAnyValue(packer, propagationStampCostFlexibility);
+            packer.packString("peering_cost"); LXMessage.packAnyValue(packer, peeringCost);
             packEntry(packer, "last_sync_attempt", lastSyncAttempt);
             packEntry(packer, "offered",  offered);
             packEntry(packer, "outgoing", outgoing);
@@ -682,7 +663,8 @@ public class LXMPeer {
             int mapSize = up.unpackMapHeader();
             byte[] destHash = null; long timebase = 0; boolean alive = false;
             double lastHeard = 0, ler = 0, str = 0, lsa = 0;
-            Double ptl = null; Integer psl = null, psc = null, pscf = null, pc = null, ss = null;
+            Double ptl = null; Integer psl = null, ss = null;
+            Double psc = null, pscf = null, pc = null;
             int offered = 0, outgoing = 0, incoming = 0;
             long rx = 0, tx = 0;
             Object[] peeringKey = null;
@@ -707,17 +689,11 @@ public class LXMPeer {
                         else { try { psl = (int) up.unpackLong(); } catch (Exception e) { up.skipValue(); } }
                         break;
                     case "propagation_stamp_cost":
-                        if (up.getNextFormat() == MessageFormat.NIL) { up.unpackNil(); }
-                        else { try { psc = (int) up.unpackLong(); } catch (Exception e) { up.skipValue(); } }
-                        break;
+                        psc = unpackNullableDouble(up); break;
                     case "propagation_stamp_cost_flexibility":
-                        if (up.getNextFormat() == MessageFormat.NIL) { up.unpackNil(); }
-                        else { try { pscf = (int) up.unpackLong(); } catch (Exception e) { up.skipValue(); } }
-                        break;
+                        pscf = unpackNullableDouble(up); break;
                     case "peering_cost":
-                        if (up.getNextFormat() == MessageFormat.NIL) { up.unpackNil(); }
-                        else { try { pc = (int) up.unpackLong(); } catch (Exception e) { up.skipValue(); } }
-                        break;
+                        pc = unpackNullableDouble(up); break;
                     case "sync_strategy": ss = (int) up.unpackLong(); break;
                     case "last_sync_attempt": lsa = up.unpackDouble(); break;
                     case "offered":  offered  = (int) up.unpackLong(); break;
@@ -732,8 +708,7 @@ public class LXMPeer {
                             int pkSize = up.unpackArrayHeader();
                             if (pkSize >= 2) {
                                 byte[] stamp = up.readPayload(up.unpackBinaryHeader());
-                                long val = up.unpackLong();
-                                peeringKey = new Object[]{stamp, val};
+                                peeringKey = new Object[]{stamp, unpackNullableDouble(up)};
                                 for (int j = 2; j < pkSize; j++) up.skipValue();
                             } else {
                                 for (int j = 0; j < pkSize; j++) up.skipValue();
@@ -741,20 +716,8 @@ public class LXMPeer {
                         }
                         break;
                     case "metadata":
-                        if (up.getNextFormat() == MessageFormat.NIL) {
-                            up.unpackNil();
-                        } else {
-                            int mSize = up.unpackMapHeader();
-                            metadata = new java.util.LinkedHashMap<>();
-                            for (int j = 0; j < mSize; j++) {
-                                int mk = up.unpackInt();
-                                if (up.getNextFormat() == MessageFormat.NIL) {
-                                    up.unpackNil(); metadata.put(mk, null);
-                                } else {
-                                    metadata.put(mk, up.readPayload(up.unpackBinaryHeader()));
-                                }
-                            }
-                        }
+                        if (up.getNextFormat() == MessageFormat.NIL) up.unpackNil();
+                        else metadata = LXMessage.unpackFieldsMap(up);
                         break;
                     case "handled_ids": {
                         int n = up.unpackArrayHeader();
@@ -877,6 +840,12 @@ public class LXMPeer {
 
     private static void packEntryNullable(MessageBufferPacker p, String k, Object v) throws IOException {
         p.packString(k); if (v == null) p.packNil(); else p.packString(v.toString());
+    }
+
+    /** Read a cost or value, which older versions stored as an integer. */
+    private static Double unpackNullableDouble(MessageUnpacker up) throws IOException {
+        Object v = LXMessage.unpackAnyValue(up);
+        return v instanceof Number ? ((Number) v).doubleValue() : null;
     }
 
     private static void packEntryNullableInt(MessageBufferPacker p, String k, Integer v) throws IOException {

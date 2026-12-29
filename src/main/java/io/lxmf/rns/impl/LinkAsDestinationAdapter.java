@@ -76,12 +76,12 @@ public final class LinkAsDestinationAdapter implements RNSDestination {
     public void setDisplayName(String name) {}
 
     @Override
-    public Integer getStampCost() {
+    public Double getStampCost() {
         return null;
     }
 
     @Override
-    public void setStampCost(Integer cost) {}
+    public void setStampCost(Double cost) {}
 
     @Override
     public void setPacketCallback(PacketCallback callback) {

@@ -44,7 +44,7 @@ public class LXMFDeliveryAnnounceHandler implements RNSAnnounceHandler {
     public void receivedAnnounce(byte[] destinationHash, RNSIdentity announcedIdentity,
                                  byte[] appData, byte[] announcePacketHash, boolean isPathResponse) {
         try {
-            Integer stampCost = LXMF.stampCostFromAppData(appData);
+            Double stampCost = LXMF.stampCostFromAppData(appData);
             lxmRouter.updateStampCost(destinationHash, stampCost);
         } catch (Exception e) {
             RNS.log("An error occurred while trying to decode announced stamp cost: " + e.getMessage(),

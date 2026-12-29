@@ -57,7 +57,7 @@ class LXMFTest {
 
     /**
      * Builds a propagation-node announce payload:
-     * [false, 1234567890L, true, 256L, 10240L, [16, 3, 18], {}]
+     * [false, 1234567890L, true, 256L, 10240L, [16, 3, 18], {impl name, version}]
      */
     private static byte[] validPnPayload() throws Exception {
         MessageBufferPacker p = MessagePack.newDefaultBufferPacker();
@@ -71,7 +71,9 @@ class LXMFTest {
         p.packLong(16L);
         p.packLong(3L);
         p.packLong(18L);
-        p.packMapHeader(0);            // 6: metadata map (empty)
+        p.packMapHeader(2);            // 6: metadata map
+        p.packInt(LXMF.PN_META_IMPL_NAME); p.packString("test");
+        p.packInt(LXMF.PN_META_VERSION);   p.packString("1.0");
         return p.toByteArray();
     }
 
@@ -135,7 +137,7 @@ class LXMFTest {
         @Test
         @DisplayName("new format with cost 16 → 16")
         void newFormatWithCost() throws Exception {
-            assertEquals(16, LXMF.stampCostFromAppData(newFormatAppData("Alice", 16, true)));
+            assertEquals(16.0, LXMF.stampCostFromAppData(newFormatAppData("Alice", 16, true)));
         }
 
         @Test
@@ -238,7 +240,7 @@ class LXMFTest {
         @Test
         @DisplayName("valid payload → 16")
         void validPayload() throws Exception {
-            assertEquals(16, LXMF.pnStampCostFromAppData(validPnPayload()));
+            assertEquals(16.0, LXMF.pnStampCostFromAppData(validPnPayload()));
         }
 
         @Test
@@ -257,7 +259,7 @@ class LXMFTest {
         @Test
         @DisplayName("payload without PN_META_NAME → null")
         void noNameEntry() throws Exception {
-            // valid payload but empty metadata map → no name
+            // valid payload without a name in the metadata map
             assertNull(LXMF.pnNameFromAppData(validPnPayload()));
         }
 
@@ -280,7 +282,9 @@ class LXMFTest {
             p.packArrayHeader(3);
             p.packLong(16L); p.packLong(3L); p.packLong(18L);
             // metadata map with PN_META_NAME
-            p.packMapHeader(1);
+            p.packMapHeader(3);
+            p.packInt(LXMF.PN_META_IMPL_NAME); p.packString("test");
+            p.packInt(LXMF.PN_META_VERSION);   p.packString("1.0");
             p.packInt(LXMF.PN_META_NAME);
             byte[] nameBytes = "TestNode".getBytes(java.nio.charset.StandardCharsets.UTF_8);
             p.packBinaryHeader(nameBytes.length);

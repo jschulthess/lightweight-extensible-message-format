@@ -15,6 +15,9 @@ import java.util.function.Supplier;
  */
 public final class StubDestination implements RNSDestination {
 
+    private String displayName;
+    private Double stampCost;
+
     private final RNSIdentity identity;
     private final int type;
 
@@ -75,22 +78,22 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public String getDisplayName() {
-        return null;
+        return displayName;
     }
 
     @Override
     public void setDisplayName(String name) {
-        // no-op
+        displayName = name;
     }
 
     @Override
-    public Integer getStampCost() {
-        return null;
+    public Double getStampCost() {
+        return stampCost;
     }
 
     @Override
-    public void setStampCost(Integer cost) {
-        // no-op
+    public void setStampCost(Double cost) {
+        stampCost = cost;
     }
 
     @Override

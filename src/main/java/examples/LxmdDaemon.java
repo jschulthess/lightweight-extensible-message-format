@@ -235,10 +235,10 @@ public class LxmdDaemon {
                 .autopeer(       (Boolean) config.get(CFG_AUTOPEER))
                 .autopeerMaxdepth((Integer) config.get(CFG_AUTOPEER_MAXDEPTH))
                 .propagationLimit((Integer) config.get(CFG_PROPAGATION_TRANSFER_MAX_SIZE))
-                .propagationCost((Integer) config.get(CFG_PROPAGATION_STAMP_COST))
-                .propagationCostFlexibility((Integer) config.get(CFG_PROPAGATION_STAMP_FLEXIBILITY))
-                .peeringCost(    (Integer) config.get(CFG_PEERING_COST))
-                .maxPeeringCost( (Integer) config.get(CFG_REMOTE_PEERING_COST_MAX))
+                .propagationCost((Double) config.get(CFG_PROPAGATION_STAMP_COST))
+                .propagationCostFlexibility((Double) config.get(CFG_PROPAGATION_STAMP_FLEXIBILITY))
+                .peeringCost(    (Double) config.get(CFG_PEERING_COST))
+                .maxPeeringCost( (Double) config.get(CFG_REMOTE_PEERING_COST_MAX))
                 .syncLimit(      (Integer) config.get(CFG_PROPAGATION_SYNC_MAX_SIZE))
                 .deliveryLimit(  (Integer) config.get(CFG_DELIVERY_TRANSFER_MAX_SIZE))
                 .fromStaticOnly( (Boolean) config.get(CFG_FROM_STATIC_ONLY))
@@ -420,14 +420,14 @@ public class LxmdDaemon {
         config.put(CFG_PROPAGATION_SYNC_MAX_SIZE, clampMinInt(
                 parseIntOrDefault(p, "propagation.propagation_sync_max_accepted_size", LXMRouter.SYNC_LIMIT), 1));
         config.put(CFG_PROPAGATION_STAMP_COST,    Math.max(
-                parseIntOrDefault(p, "propagation.propagation_stamp_cost_target", LXMRouter.PROPAGATION_COST),
+                parseDoubleOrDefault(p, "propagation.propagation_stamp_cost_target", LXMRouter.PROPAGATION_COST),
                 LXMRouter.PROPAGATION_COST_MIN));
         config.put(CFG_PROPAGATION_STAMP_FLEXIBILITY, Math.max(
-                parseIntOrDefault(p, "propagation.propagation_stamp_cost_flexibility", LXMRouter.PROPAGATION_COST_FLEX), 0));
+                parseDoubleOrDefault(p, "propagation.propagation_stamp_cost_flexibility", LXMRouter.PROPAGATION_COST_FLEX), 0));
         config.put(CFG_PEERING_COST,              Math.max(
-                parseIntOrDefault(p, "propagation.peering_cost", LXMRouter.PEERING_COST), 0));
+                parseDoubleOrDefault(p, "propagation.peering_cost", LXMRouter.PEERING_COST), 0));
         config.put(CFG_REMOTE_PEERING_COST_MAX,   Math.max(
-                parseIntOrDefault(p, "propagation.remote_peering_cost_max", LXMRouter.MAX_PEERING_COST), 0));
+                parseDoubleOrDefault(p, "propagation.remote_peering_cost_max", LXMRouter.MAX_PEERING_COST), 0));
         config.put(CFG_FROM_STATIC_ONLY,          Boolean.parseBoolean(p.getProperty("propagation.from_static_only", "false")));
         String maxPeersStr = p.getProperty("propagation.max_peers");
         config.put(CFG_MAX_PEERS,                 maxPeersStr != null ? Integer.parseInt(maxPeersStr) : LXMRouter.MAX_PEERS);
@@ -551,6 +551,7 @@ public class LxmdDaemon {
             "# Maximum accepted size per propagation node sync, in kilobytes\n" +
             "# propagation.propagation_sync_max_accepted_size = 10240\n" +
             "\n" +
+            "# Stamp and peering costs may be fractional, for example 16.5\n" +
             "# Target stamp cost required to deliver messages via this node\n" +
             "# propagation.propagation_stamp_cost_target = 16\n" +
             "\n" +

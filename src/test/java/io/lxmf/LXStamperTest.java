@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Tests for {@link LXStamper} — workblock generation, stamp validation, and stamp generation.
  *
- * <p>All tests use WORKBLOCK_EXPAND_ROUNDS_PEERING (25 rounds) to stay fast.
+ * <p>Expanded workblocks use WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY (25 rounds) to stay fast.
  */
 @DisplayName("LXStamper")
 class LXStamperTest {
@@ -24,7 +24,7 @@ class LXStamperTest {
         TestProvider.install();
     }
 
-    private static final int FAST_ROUNDS = LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING; // 25
+    private static final int FAST_ROUNDS = LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY; // 25
 
     // ── stampWorkblock ────────────────────────────────────────────────────────
 
@@ -107,7 +107,7 @@ class LXStamperTest {
                 }
             }
             assertNotNull(stamp, "Could not find a valid stamp in 10000 tries (extremely unlikely)");
-            int value = LXStamper.stampValue(wb, stamp);
+            double value = LXStamper.stampValue(wb, stamp);
             assertTrue(value >= 1, "stampValue should be >= 1 for a cost-1-valid stamp");
         }
     }

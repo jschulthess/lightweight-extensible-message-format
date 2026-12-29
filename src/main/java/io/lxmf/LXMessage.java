@@ -75,8 +75,8 @@ public class LXMessage {
     public static final int LXMF_OVERHEAD      = 2 * DESTINATION_LENGTH + SIGNATURE_LENGTH
                                                   + TIMESTAMP_SIZE + STRUCT_OVERHEAD;
 
-    /** Default RNS Packet.ENCRYPTED_MDU = 383; we add 8 for the LXMF timestamp. */
-    public static final int ENCRYPTED_PACKET_MDU         = RNSPacket.ENCRYPTED_MDU + TIMESTAMP_SIZE;
+    /** Default RNS Packet.ENCRYPTED_MDU = 383, the most that fits in one encrypted packet. */
+    public static final int ENCRYPTED_PACKET_MDU         = RNSPacket.ENCRYPTED_MDU;
     public static final int ENCRYPTED_PACKET_MAX_CONTENT = ENCRYPTED_PACKET_MDU - LXMF_OVERHEAD + DESTINATION_LENGTH;
 
     /** Default RNS Link.MDU = 431. */
@@ -92,10 +92,10 @@ public class LXMessage {
     public static final long TICKET_GRACE    =  5L * 24 * 60 * 60;
     public static final long TICKET_RENEW    = 14L * 24 * 60 * 60;
     public static final long TICKET_INTERVAL =  1L * 24 * 60 * 60;
-    public static final int  COST_TICKET     = 0x100;
+    public static final double COST_TICKET   = 0x100;
 
     // ── Encryption descriptions ────────────────────────────────────────────────
-    public static final String ENCRYPTION_DESCRIPTION_AES         = "AES-128";
+    public static final String ENCRYPTION_DESCRIPTION_AES         = "AES-256";
     public static final String ENCRYPTION_DESCRIPTION_EC          = "Curve25519";
     public static final String ENCRYPTION_DESCRIPTION_UNENCRYPTED = "Unencrypted";
 
@@ -136,14 +136,14 @@ public class LXMessage {
     public Float   q;
 
     public byte[]  stamp;
-    public Integer stampCost;
-    public Integer stampValue;
+    public Double  stampCost;
+    public Double  stampValue;
     public boolean stampValid             = false;
     public boolean stampChecked           = false;
     public byte[]  propagationStamp;
-    public Integer propagationStampValue;
+    public Double  propagationStampValue;
     public boolean propagationStampValid  = false;
-    public Integer propagationTargetCost;
+    public Double  propagationTargetCost;
     public boolean deferStamp             = true;
     public boolean deferPropagationStamp  = true;
     public byte[]  outboundTicket;
@@ -177,7 +177,7 @@ public class LXMessage {
                      Map<Integer, Object> fields,
                      int desiredMethod,
                      byte[] destinationHash, byte[] sourceHash,
-                     Integer stampCost, boolean includeTicket) {
+                     Number stampCost, boolean includeTicket) {
 
         if (destination != null) {
             this.destination     = destination;
@@ -199,7 +199,7 @@ public class LXMessage {
         setContentFromString(content != null ? content : "");
         setFields(fields);
 
-        this.stampCost      = stampCost;
+        this.stampCost      = stampCost != null ? stampCost.doubleValue() : null;
         this.includeTicket  = includeTicket;
         this.desiredMethod  = desiredMethod;
     }
@@ -263,7 +263,7 @@ public class LXMessage {
      * Validate this message's stamp against {@code targetCost}.
      * If {@code tickets} is non-null, also accepts a valid ticket as proof.
      */
-    public boolean validateStamp(int targetCost, Iterable<byte[]> tickets) {
+    public boolean validateStamp(double targetCost, Iterable<byte[]> tickets) {
         if (tickets != null) {
             for (byte[] ticket : tickets) {
                 try {
@@ -281,10 +281,11 @@ public class LXMessage {
 
         if (stamp == null) return false;
 
-        byte[] workblock = LXStamper.stampWorkblock(messageId, LXStamper.WORKBLOCK_EXPAND_ROUNDS);
-        if (LXStamper.stampValid(stamp, targetCost, workblock)) {
+        Double value = LXStamper.validatedValue(messageId, stamp, targetCost,
+                LXStamper.WORKBLOCK_EXPAND_ROUNDS_LEGACY);
+        if (value != null) {
             RNS.log("Stamp on " + this + " validated", RNS.LOG_DEBUG);
-            this.stampValue = LXStamper.stampValue(workblock, stamp);
+            this.stampValue = value;
             return true;
         }
         return false;
@@ -321,7 +322,7 @@ public class LXMessage {
     /**
      * Return the propagation stamp for this message.
      */
-    public byte[] getPropagationStamp(int targetCost) {
+    public byte[] getPropagationStamp(double targetCost) {
         if (propagationStamp != null) return propagationStamp;
 
         this.propagationTargetCost = targetCost;

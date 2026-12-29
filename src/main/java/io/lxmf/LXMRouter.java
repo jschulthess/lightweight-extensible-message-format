@@ -11,7 +11,6 @@ import io.lxmf.rns.RNSPacket;
 import io.lxmf.rns.RNSRequestHandler;
 import io.lxmf.rns.RNSResource;
 import org.msgpack.core.MessageBufferPacker;
-import org.msgpack.core.MessageFormat;
 import org.msgpack.core.MessagePack;
 import org.msgpack.core.MessageUnpacker;
 
@@ -111,9 +110,9 @@ public class LXMRouter {
         public long         msgSize;
         public List<byte[]> handledPeers   = new ArrayList<>();
         public List<byte[]> unhandledPeers = new ArrayList<>();
-        public int          stampValue;
+        public double       stampValue;
 
-        public PropagationEntry(byte[] destHash, String path, double received, long size, int stamp) {
+        public PropagationEntry(byte[] destHash, String path, double received, long size, double stamp) {
             this.destinationHash = destHash;
             this.filePath        = path;
             this.received        = received;
@@ -125,11 +124,12 @@ public class LXMRouter {
     /** Parameters carried in a propagation-node announce, used by the announce handler. */
     public static final class PeerParams {
         public final long  timebase;
-        public final int   transferLimit, syncLimit, stampCost, stampFlexibility, peeringCost;
+        public final int   transferLimit, syncLimit;
+        public final double stampCost, stampFlexibility, peeringCost;
         public final Map<Integer, Object> metadata;
 
         public PeerParams(long timebase, int transferLimit, int syncLimit,
-                          int stampCost, int stampFlexibility, int peeringCost,
+                          double stampCost, double stampFlexibility, double peeringCost,
                           Map<Integer, Object> metadata) {
             this.timebase         = timebase;
             this.transferLimit    = transferLimit;
@@ -144,8 +144,8 @@ public class LXMRouter {
     /** Outbound stamp cost entry: [timestamp, cost]. */
     private static final class StampCostEntry {
         double timestamp;
-        Integer cost;
-        StampCostEntry(double ts, Integer cost) { this.timestamp = ts; this.cost = cost; }
+        Double cost;
+        StampCostEntry(double ts, Double cost) { this.timestamp = ts; this.cost = cost; }
     }
 
     // ── Instance state ────────────────────────────────────────────────────────
@@ -198,10 +198,10 @@ public class LXMRouter {
     private int     propagationPerTransferLimit;
     private int     propagationPerSyncLimit;
     private int     deliveryPerTransferLimit;
-    private int     propagationStampCost;
-    private int     propagationStampCostFlexibility;
-    private int     peeringCost;
-    private int     maxPeeringCost;
+    private double  propagationStampCost;
+    private double  propagationStampCostFlexibility;
+    private double  peeringCost;
+    private double  maxPeeringCost;
     private boolean enforceRatchets;
     private boolean enforceStamps;
     private int     defaultSyncStrategy;
@@ -296,10 +296,10 @@ public class LXMRouter {
         int      propagationLimit       = PROPAGATION_LIMIT;
         int      syncLimit              = SYNC_LIMIT;
         int      deliveryLimit          = DELIVERY_LIMIT;
-        int      propagationCost        = PROPAGATION_COST;
-        int      propagationCostFlexibility = PROPAGATION_COST_FLEX;
-        int      peeringCost            = PEERING_COST;
-        int      maxPeeringCost         = MAX_PEERING_COST;
+        double   propagationCost        = PROPAGATION_COST;
+        double   propagationCostFlexibility = PROPAGATION_COST_FLEX;
+        double   peeringCost            = PEERING_COST;
+        double   maxPeeringCost         = MAX_PEERING_COST;
         boolean  enforceRatchets        = false;
         boolean  enforceStamps          = false;
         int      syncStrategy           = LXMPeer.STRATEGY_PERSISTENT;
@@ -313,10 +313,10 @@ public class LXMRouter {
         public Builder propagationLimit(int v)          { propagationLimit = v; return this; }
         public Builder syncLimit(int v)                 { syncLimit = v; return this; }
         public Builder deliveryLimit(int v)             { deliveryLimit = v; return this; }
-        public Builder propagationCost(int v)           { propagationCost = v; return this; }
-        public Builder propagationCostFlexibility(int v){ propagationCostFlexibility = v; return this; }
-        public Builder peeringCost(int v)               { peeringCost = v; return this; }
-        public Builder maxPeeringCost(int v)            { maxPeeringCost = v; return this; }
+        public Builder propagationCost(double v)           { propagationCost = v; return this; }
+        public Builder propagationCostFlexibility(double v){ propagationCostFlexibility = v; return this; }
+        public Builder peeringCost(double v)               { peeringCost = v; return this; }
+        public Builder maxPeeringCost(double v)            { maxPeeringCost = v; return this; }
         public Builder enforceRatchets(boolean v)       { enforceRatchets = v; return this; }
         public Builder enforceStamps(boolean v)         { enforceStamps = v; return this; }
         public Builder syncStrategy(int v)              { syncStrategy = v; return this; }
@@ -341,7 +341,7 @@ public class LXMRouter {
      * @return the created delivery destination
      */
     public RNSDestination registerDeliveryIdentity(RNSIdentity identity,
-                                                    String displayName, Integer stampCost) {
+                                                    String displayName, Number stampCost) {
         if (!deliveryDestinations.isEmpty()) {
             RNS.log("Currently only one delivery identity is supported per LXMRouter", RNS.LOG_ERROR);
             return null;
@@ -368,13 +368,13 @@ public class LXMRouter {
         this.deliveryCallback = callback;
     }
 
-    public boolean setInboundStampCost(byte[] destinationHash, Integer stampCost) {
+    public boolean setInboundStampCost(byte[] destinationHash, Number stampCost) {
         RNSDestination d = deliveryDestinations.get(destinationHash);
         if (d == null) return false;
-        if (stampCost == null || stampCost < 1) {
+        if (stampCost == null || stampCost.doubleValue() < 1) {
             d.setStampCost(null);
-        } else if (stampCost < 255) {
-            d.setStampCost(stampCost);
+        } else if (stampCost.doubleValue() < StampCost.CAP) {
+            d.setStampCost(stampCost.doubleValue());
         } else {
             return false;
         }
@@ -390,12 +390,12 @@ public class LXMRouter {
 
     // ── Stamp cost management ─────────────────────────────────────────────────
 
-    public Integer getOutboundStampCost(byte[] destinationHash) {
+    public Double getOutboundStampCost(byte[] destinationHash) {
         StampCostEntry e = outboundStampCosts.get(destinationHash);
         return e != null ? e.cost : null;
     }
 
-    public void updateStampCost(byte[] destinationHash, Integer stampCost) {
+    public void updateStampCost(byte[] destinationHash, Double stampCost) {
         RNS.log("Updating outbound stamp cost for " + RNS.prettyhexrep(destinationHash) + " to " + stampCost,
                 RNS.LOG_DEBUG);
         outboundStampCosts.put(destinationHash, new StampCostEntry(
@@ -482,7 +482,7 @@ public class LXMRouter {
                         try {
                             byte[] transientId = hexToBytes(parts[0]);
                             double received    = Double.parseDouble(parts[1]);
-                            int    stampVal    = Integer.parseInt(parts[2]);
+                            double stampVal    = StampCost.quantize(Double.parseDouble(parts[2]));
                             String filePath    = messagePath + "/" + filename;
                             long   size        = new File(filePath).length();
                             try (FileInputStream fis = new FileInputStream(filePath)) {
@@ -683,7 +683,7 @@ public class LXMRouter {
         return e != null ? e.msgSize : 0;
     }
 
-    public Integer getStampValue(byte[] transientId) {
+    public Double getStampValue(byte[] transientId) {
         PropagationEntry e = propagationEntries.get(transientId);
         return e != null ? e.stampValue : null;
     }
@@ -1012,7 +1012,7 @@ public class LXMRouter {
                 return;
             }
 
-            int minAcceptedCost = Math.max(0, propagationStampCost - propagationStampCostFlexibility);
+            double minAcceptedCost = Math.max(0, propagationStampCost - propagationStampCostFlexibility);
             List<LXStamper.ValidatedPnStamp> validated = LXStamper.validatePnStamps(blobs, minAcceptedCost);
 
             RNS.log("Received " + blobs.size() + " message(s), validating stamps...", RNS.LOG_VERBOSE);
@@ -1277,7 +1277,7 @@ public class LXMRouter {
             }
             up.close();
 
-            int minAcceptedCost = Math.max(0, propagationStampCost - propagationStampCostFlexibility);
+            double minAcceptedCost = Math.max(0, propagationStampCost - propagationStampCostFlexibility);
             List<LXStamper.ValidatedPnStamp> validated = LXStamper.validatePnStamps(blobs, minAcceptedCost);
 
             for (LXStamper.ValidatedPnStamp v : validated) {
@@ -1293,7 +1293,7 @@ public class LXMRouter {
      * Core propagation handler. Mirrors Python's lxmf_propagation().
      * Delivers locally if we have the destination; stores in PN message store otherwise.
      */
-    private boolean lxmfPropagation(byte[] lxmfData, LXMPeer fromPeer, int stampValue, byte[] stampData) {
+    private boolean lxmfPropagation(byte[] lxmfData, LXMPeer fromPeer, double stampValue, byte[] stampData) {
         try {
             if (lxmfData.length < LXMessage.LXMF_OVERHEAD) return false;
 
@@ -1543,7 +1543,7 @@ public class LXMRouter {
         double now = System.currentTimeMillis() / 1000.0;
 
         // Refresh stamp cost and ticket for this destination
-        Integer outboundStampCost = getOutboundStampCost(lxm.getDestinationHash());
+        Double outboundStampCost = getOutboundStampCost(lxm.getDestinationHash());
         if (outboundStampCost != null) lxm.stampCost = outboundStampCost;
         byte[] ticket = getOutboundTicket(lxm.getDestinationHash());
         if (ticket != null) lxm.outboundTicket = ticket;
@@ -1818,9 +1818,9 @@ public class LXMRouter {
                 byte[] k = up.readPayload(up.unpackBinaryHeader());
                 int arrSz = up.unpackArrayHeader();
                 double ts = up.unpackDouble();
-                Integer cost = null;
-                if (up.getNextFormat() != MessageFormat.NIL) cost = up.unpackInt();
-                else up.unpackNil();
+                // Files written by earlier versions hold integer costs
+                Object stored = LXMessage.unpackAnyValue(up);
+                Double cost = stored instanceof Number ? ((Number) stored).doubleValue() : null;
                 outboundStampCosts.put(k, new StampCostEntry(ts, cost));
             }
             cleanOutboundStampCosts();
@@ -1904,7 +1904,7 @@ public class LXMRouter {
                 packer.packBinaryHeader(e.getKey().length); packer.writePayload(e.getKey());
                 packer.packArrayHeader(2);
                 packer.packDouble(e.getValue().timestamp);
-                if (e.getValue().cost == null) packer.packNil(); else packer.packInt(e.getValue().cost);
+                if (e.getValue().cost == null) packer.packNil(); else packer.packDouble(e.getValue().cost);
             }
             try (FileOutputStream fos = new FileOutputStream(storagePath + "/outbound_stamp_costs")) {
                 fos.write(packer.toByteArray());
@@ -1979,12 +1979,12 @@ public class LXMRouter {
 
     // ── Announce helpers ──────────────────────────────────────────────────────
 
-    private byte[] getAnnounceAppData(byte[] destinationHash) {
+    byte[] getAnnounceAppData(byte[] destinationHash) {
         RNSDestination d = deliveryDestinations.get(destinationHash);
         if (d == null) return null;
         try {
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
-            packer.packArrayHeader(2);
+            packer.packArrayHeader(4);
             String dn = d.getDisplayName();
             if (dn != null) {
                 byte[] dnBytes = dn.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -1992,36 +1992,41 @@ public class LXMRouter {
             } else {
                 packer.packNil();
             }
-            Integer sc = d.getStampCost();
-            if (sc != null) packer.packInt(sc); else packer.packNil();
+            // Integer cost for nodes older than LXMF 1.3.2, exact cost as the last element
+            Double sc = d.getStampCost();
+            if (sc != null) sc = StampCost.quantize(sc);
+            if (sc != null) packer.packInt((int) Math.ceil(sc)); else packer.packNil();
+            packer.packArrayHeader(1);
+            packer.packInt(LXMF.SF_COMPRESSION);
+            if (sc != null) packer.packDouble(sc); else packer.packNil();
             return packer.toByteArray();
         } catch (IOException e) { return null; }
     }
 
-    private byte[] getPropagationNodeAppData() {
+    byte[] getPropagationNodeAppData() {
         try {
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
-            packer.packArrayHeader(7);
+            packer.packArrayHeader(8);
             packer.packBoolean(false);                               // 0: legacy
             packer.packLong(System.currentTimeMillis() / 1000L);   // 1: timebase
             packer.packBoolean(propagationNode && !fromStaticOnly); // 2: node state
             packer.packInt(propagationPerTransferLimit);            // 3: transfer limit
             packer.packInt(propagationPerSyncLimit);                // 4: sync limit
             packer.packArrayHeader(3);
-            packer.packInt(propagationStampCost);                   // 5[0]: stamp cost
-            packer.packInt(propagationStampCostFlexibility);        // 5[1]: flexibility
-            packer.packInt(peeringCost);                            // 5[2]: peering cost
-            // 6: metadata
+            packer.packInt((int) Math.ceil(propagationStampCost));  // 5[0]: stamp cost, rounded up
+            packer.packInt((int) Math.ceil(propagationStampCostFlexibility)); // 5[1]: flexibility
+            packer.packInt((int) Math.ceil(peeringCost));           // 5[2]: peering cost
+            // 6: metadata. Nodes running LXMF 1.3.2+ reject announces without name and version.
             Map<Integer, Object> metadata = new LinkedHashMap<>();
+            metadata.put(LXMF.PN_META_IMPL_NAME, LXMF.IMPL_NAME);
+            metadata.put(LXMF.PN_META_VERSION, LXMF.VERSION);
             if (name != null) metadata.put(LXMF.PN_META_NAME, name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            packer.packMapHeader(metadata.size());
-            for (Map.Entry<Integer, Object> e : metadata.entrySet()) {
-                packer.packInt(e.getKey());
-                if (e.getValue() instanceof byte[]) {
-                    byte[] v = (byte[]) e.getValue();
-                    packer.packBinaryHeader(v.length); packer.writePayload(v);
-                }
-            }
+            LXMessage.packAnyValue(packer, metadata);
+            // 7: exact costs, ignored by nodes older than LXMF 1.3.2
+            packer.packArrayHeader(3);
+            packer.packDouble(propagationStampCost);
+            packer.packDouble(propagationStampCostFlexibility);
+            packer.packDouble(peeringCost);
             return packer.toByteArray();
         } catch (IOException e) { return null; }
     }

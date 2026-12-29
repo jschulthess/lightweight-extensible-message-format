@@ -44,6 +44,11 @@ public final class StubDestination implements RNSDestination {
         this.link = link;
     }
 
+    public StubDestination withUnderlyingLink(RNSLink link) {
+        this.link = link;
+        return this;
+    }
+
     @Override
     public byte[] getHash() {
         return link != null ? link.getLinkId() : identity.getHash();

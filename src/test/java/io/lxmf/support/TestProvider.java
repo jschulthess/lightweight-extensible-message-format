@@ -43,6 +43,35 @@ public final class TestProvider implements RNSProvider {
     /** Whether paths to all destinations are known. */
     public volatile boolean pathsKnown = false;
 
+    /** Optional handler for resource creation; null keeps the default failure. */
+    private volatile java.util.function.Consumer<ResourceCall> resourceHandler = null;
+
+    /** Captures the arguments of a {@link #createResource} call. */
+    public static final class ResourceCall {
+        public final byte[] data;
+        public final RNSLink link;
+        public final Consumer<RNSResource> callback;
+        public final RNSResource resource;
+
+        public ResourceCall(byte[] data, RNSLink link, Consumer<RNSResource> callback,
+                            RNSResource resource) {
+            this.data = data;
+            this.link = link;
+            this.callback = callback;
+            this.resource = resource;
+        }
+    }
+
+    /** Install a handler that receives every createResource call and returns its resource. */
+    public void setResourceHandler(java.util.function.Consumer<ResourceCall> handler) {
+        this.resourceHandler = handler;
+    }
+
+    /** Let messages be sent as resources, which are recorded on their {@link StubLink}. */
+    public void recordResources() {
+        setResourceHandler(call -> ((StubLink) call.link).resources.add((StubResource) call.resource));
+    }
+
     // ── Public install API ────────────────────────────────────────────────────
 
     /**
@@ -132,8 +161,12 @@ public final class TestProvider implements RNSProvider {
                                       Consumer<RNSResource> callback,
                                       Consumer<RNSResource> progressCallback,
                                       boolean autoCompress) {
-        StubResource resource = new StubResource(data, link, callback);
-        ((StubLink) link).resources.add(resource);
+        java.util.function.Consumer<ResourceCall> handler = resourceHandler;
+        if (handler == null) {
+            throw new UnsupportedOperationException("createResource not supported in tests");
+        }
+        RNSResource resource = new StubResource(link, data, callback, progressCallback, autoCompress);
+        handler.accept(new ResourceCall(data, link, callback, resource));
         return resource;
     }
 

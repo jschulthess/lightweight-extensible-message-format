@@ -2,15 +2,13 @@ package io.lxmf;
 
 import io.lxmf.rns.RNS;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 
 /** Writes files so that a crash leaves either the old or the new content, but never a part of it. */
 final class AtomicFile {
@@ -28,11 +26,10 @@ final class AtomicFile {
         // Created by name rather than createTempFile(), which would restrict access to the owner
         Path temp = file.resolveSibling(TEMP_PREFIX + RNS.hexrep(RNS.randomBytes(8), false));
         try {
-            try (FileChannel channel = FileChannel.open(temp,
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                ByteBuffer buffer = ByteBuffer.wrap(content);
-                while (buffer.hasRemaining()) channel.write(buffer);
-                if (durable) channel.force(true);
+            // Not a FileChannel, which can't write in a thread that has been interrupted
+            try (FileOutputStream out = new FileOutputStream(temp.toFile())) {
+                out.write(content);
+                if (durable) out.getFD().sync();
             }
             try {
                 Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

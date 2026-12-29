@@ -25,9 +25,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /**
  * Central LXMF router: manages delivery destinations, outbound messages, and optionally
@@ -71,6 +73,9 @@ public class LXMRouter {
 
     public static final int    PR_PATH_TIMEOUT        = 10;
     public static final long   PN_STAMP_THROTTLE      = 300;
+
+    /** How long {@link #stop()} waits for a running job before saving state. */
+    private static final long  STOP_TIMEOUT_MS        = 5_000L;
 
     // Propagation transfer states
     public static final int PR_IDLE              = 0x00;
@@ -269,7 +274,10 @@ public class LXMRouter {
     /** Hash of the content last written to each state file. */
     private final Map<String, byte[]> writtenState = new HashMap<>();
 
-    private volatile boolean exitHandlerRunning = false;
+    private final AtomicBoolean exitHandlerRunning = new AtomicBoolean(false);
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private volatile Thread shutdownHook;
+    private volatile Thread jobLoopThread;
     private int processingCount = 0;
 
     /** Messages waiting for stamp generation before they enter the outbound queue. */
@@ -319,7 +327,10 @@ public class LXMRouter {
 
         loadPersistedState();
 
-        Runtime.getRuntime().addShutdownHook(new Thread(this::exitHandler));
+        if (cfg.installShutdownHook) {
+            shutdownHook = new Thread(this::exitHandler, "lxmf-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+        }
         startJobLoop();
     }
 
@@ -346,6 +357,7 @@ public class LXMRouter {
         boolean  sequentialValidation   = true;
         boolean  staticSequential       = false;
         long     stampThrottle          = PN_STAMP_THROTTLE;
+        boolean  installShutdownHook    = true;
 
         public Builder autopeer(boolean v)              { autopeer = v; return this; }
         public Builder autopeerMaxdepth(int v)          { autopeerMaxdepth = v; return this; }
@@ -371,6 +383,7 @@ public class LXMRouter {
         public Builder staticSequential(boolean v)      { staticSequential = v; return this; }
         /** Seconds to refuse syncs from a node that delivered invalid stamps. */
         public Builder stampThrottle(long v)            { stampThrottle = v; return this; }
+        public Builder installShutdownHook(boolean v)   { installShutdownHook = v; return this; }
     }
 
     // ── Public API ────────────────────────────────────────────────────────────
@@ -1159,8 +1172,6 @@ public class LXMRouter {
 
     private void deliveryLinkEstablished(RNSLink link) {
         link.setPacketCallback(this::deliveryPacket);
-        link.acceptResources(size -> size <= deliveryPerTransferLimit * 1000L);
-        // Register large-message resource handler
         link.setResourceStartCallback(resource -> {
             resource.setConcludedCallback(res -> {
                 if (res.getStatus() == RNSResource.COMPLETE) {
@@ -1173,13 +1184,25 @@ public class LXMRouter {
                 }
             });
         });
+        acceptResources(link, size -> size <= deliveryPerTransferLimit * 1000L);
         directLinks.put(link.getLinkId(), link);
+    }
+
+    /** Accept inbound resources whose data size in bytes satisfies {@code sizeFilter}. */
+    private static void acceptResources(RNSLink link, LongPredicate sizeFilter) {
+        // Order matters: the accept callback must be registered BEFORE the strategy flips to
+        // ACCEPT_APP, otherwise an inbound resource ad could observe ACCEPT_APP with a null
+        // callback and be dropped (native Link only consults the callback under ACCEPT_APP).
+        link.setResourceCallback(ad -> sizeFilter.test(ad != null ? ad.getDataSize() : 0));
+        link.setResourceStrategy(RNSLink.RESOURCE_ACCEPT_APP);
     }
 
     private void propagationLinkEstablished(RNSLink link) {
         activePropagationLinks.add(link);
         link.setPacketCallback((data, packet) -> propagationPacket(link, data, packet));
-        link.acceptResources(size -> {
+        link.setResourceStartCallback(resource ->
+                resource.setConcludedCallback(this::propagationResourceConcluded));
+        acceptResources(link, size -> {
             // Clients never identify themselves for an upload, but other nodes always do
             RNSIdentity remoteId = link.getRemoteIdentity();
             if (fromStaticOnly && remoteId != null && !isStaticPeer(propagationHash(remoteId))) return false;
@@ -1187,8 +1210,6 @@ public class LXMRouter {
             inboundSyncs.computeIfPresent(link.getLinkId(), (id, started) -> true);
             return true;
         });
-        link.setResourceStartCallback(resource ->
-                resource.setConcludedCallback(this::propagationResourceConcluded));
     }
 
     /** Extract the messages from a propagation transfer: [remote_timebase, [message + stamp, ...]]. */
@@ -2069,9 +2090,9 @@ public class LXMRouter {
 
     private void startJobLoop() {
         Thread t = new Thread(() -> {
-            while (true) {
+            while (!stopped.get()) {
                 try {
-                    if (!exitHandlerRunning) jobs();
+                    if (!exitHandlerRunning.get()) jobs();
                 } catch (Exception e) {
                     RNS.log("An error occurred while running LXMRouter jobs: " + e.getMessage(), RNS.LOG_ERROR);
                 }
@@ -2080,6 +2101,7 @@ public class LXMRouter {
         });
         t.setDaemon(true);
         t.setName("LXMRouter-JobLoop");
+        jobLoopThread = t;
         t.start();
     }
 
@@ -2517,9 +2539,56 @@ public class LXMRouter {
 
     // ── Shutdown ──────────────────────────────────────────────────────────────
 
+    /**
+     * Stops the router: ends the job loop, saves the state that lives outside the
+     * message store (transient ids, stamp costs, tickets, propagation peers) and
+     * releases the JVM shutdown hook installed by the constructor.
+     * <p>
+     * Blocking: it waits up to {@value #STOP_TIMEOUT_MS} ms for a running job to
+     * finish before saving, so a caller on a UI thread should run it on a worker.
+     * Idempotent; a stopped router keeps its destinations but no longer processes
+     * outbound messages.
+     * <p>
+     * Closing links belongs to the transport layer: call {@code Reticulum.stop()}
+     * (which detaches the interfaces) after this method when the router is part of
+     * a node.
+     */
+    public void stop() {
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
+
+        Thread hook = shutdownHook;
+        shutdownHook = null;
+        if (hook != null) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException e) {
+                // The JVM is already shutting down and runs the hook itself.
+            }
+        }
+
+        Thread loop = jobLoopThread;
+        jobLoopThread = null;
+        if (loop != null && loop != Thread.currentThread()) {
+            loop.interrupt();
+            try {
+                loop.join(STOP_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (loop.isAlive()) {
+                RNS.log("LXMRouter job loop did not stop within " + STOP_TIMEOUT_MS + " ms", RNS.LOG_WARNING);
+            }
+        }
+
+        exitHandler();
+    }
+
     void exitHandler() {
-        if (exitHandlerRunning) return;
-        exitHandlerRunning = true;
+        if (!exitHandlerRunning.compareAndSet(false, true)) {
+            return;
+        }
         RNS.log("LXMRouter exiting, saving state...", RNS.LOG_NOTICE);
         if (propagationNode) flushQueues();
         saveState();

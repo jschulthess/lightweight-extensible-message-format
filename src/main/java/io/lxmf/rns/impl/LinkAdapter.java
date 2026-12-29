@@ -5,6 +5,7 @@ import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSLinkRequestReceipt;
 import io.lxmf.rns.RNSResource;
+import io.lxmf.rns.RNSResourceAdvertisement;
 import io.reticulum.link.Link;
 import io.reticulum.link.LinkStatus;
 import io.reticulum.resource.Resource;
@@ -13,7 +14,7 @@ import io.reticulum.resource.ResourceStrategy;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.function.Consumer;
-import java.util.function.LongPredicate;
+import java.util.function.Function;
 
 /** Wraps a native {@link Link} as an {@link RNSLink}. */
 public final class LinkAdapter implements RNSLink {
@@ -136,9 +137,17 @@ public final class LinkAdapter implements RNSLink {
     }
 
     @Override
-    public void acceptResources(LongPredicate sizeFilter) {
-        link.setResourceStrategy(ResourceStrategy.ACCEPT_APP);
-        link.setResourceCallback(advertisement -> sizeFilter.test(advertisement.getDataSize()));
+    public void setResourceStrategy(int strategy) {
+        io.reticulum.resource.ResourceStrategy[] values = io.reticulum.resource.ResourceStrategy.values();
+        if (strategy < 0 || strategy >= values.length) {
+            throw new IllegalArgumentException("resource strategy " + strategy + " is not a native ResourceStrategy ordinal");
+        }
+        link.setResourceStrategy(values[strategy]);
+    }
+
+    @Override
+    public void setResourceCallback(Function<RNSResourceAdvertisement, Boolean> callback) {
+        link.setResourceCallback(callback == null ? null : ad -> callback.apply(ad != null ? new ResourceAdvertisementAdapter(ad) : null));
     }
 
     @Override

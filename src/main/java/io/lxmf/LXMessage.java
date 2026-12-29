@@ -814,8 +814,10 @@ public class LXMessage {
             throw new IllegalStateException("Cannot synthesize resource before delivery destination is known");
 
         RNSLink link = deliveryDestination.getUnderlyingLink();
-        if (link == null || link.getStatus() != RNSLink.ACTIVE)
-            throw new IllegalStateException("Cannot synthesize resource without an active link");
+        if (link == null)
+            throw new IllegalStateException("Cannot synthesize resource for LXMF message on a delivery destination that was not a link");
+        if (link.getStatus() != RNSLink.ACTIVE)
+            throw new IllegalStateException("Cannot synthesize resource for LXMF message on a link that was not active");
 
         byte[] data = (method == DIRECT) ? packed : propagationPacked;
         Consumer<RNSResource> cb = res -> {

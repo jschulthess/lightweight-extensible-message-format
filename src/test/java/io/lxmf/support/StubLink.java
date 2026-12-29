@@ -6,11 +6,12 @@ import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSLinkRequestReceipt;
 import io.lxmf.rns.RNSResource;
+import io.lxmf.rns.RNSResourceAdvertisement;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
-import java.util.function.LongPredicate;
+import java.util.function.Function;
 
 /** An active {@link RNSLink} that records what is sent over it. */
 public final class StubLink implements RNSLink {
@@ -25,8 +26,27 @@ public final class StubLink implements RNSLink {
 
     public RNSDestination.PacketCallback packetCallback;
     public ResourceStartCallback resourceStartCallback;
-    /** Null until the code under test accepts resources. */
-    public LongPredicate resourceFilter;
+    private int lastResourceStrategy = RESOURCE_ACCEPT_NONE;
+    private Function<RNSResourceAdvertisement, Boolean> resourceCallback;
+
+    public void setStatus(int status) { this.status = status; }
+
+    /** Strategy last passed to {@link #setResourceStrategy(int)}; NONE before any call. */
+    public int getLastResourceStrategy() { return lastResourceStrategy; }
+
+    /** Accept-callback last passed to {@link #setResourceCallback}; null before any call. */
+    public Function<RNSResourceAdvertisement, Boolean> getLastResourceCallback() { return resourceCallback; }
+
+    /** Whether the code under test accepts an inbound resource of this size. */
+    public boolean accepts(long size) {
+        return lastResourceStrategy == RESOURCE_ACCEPT_APP && resourceCallback.apply(new RNSResourceAdvertisement() {
+            @Override public long getDataSize()     { return size; }
+            @Override public int getParts()         { return 1; }
+            @Override public boolean isCompressed() { return false; }
+            @Override public RNSLink getLink()      { return StubLink.this; }
+            @Override public byte[] getHash()       { return null; }
+        });
+    }
 
     /** A request sent over the link, which the test answers. */
     public static final class Request {
@@ -82,6 +102,7 @@ public final class StubLink implements RNSLink {
 
     @Override public void setPacketCallback(RNSDestination.PacketCallback callback) { packetCallback = callback; }
     @Override public void setResourceStartCallback(ResourceStartCallback callback)  { resourceStartCallback = callback; }
-    @Override public void acceptResources(LongPredicate sizeFilter)                 { resourceFilter = sizeFilter; }
+    @Override public void setResourceStrategy(int strategy) { lastResourceStrategy = strategy; }
+    @Override public void setResourceCallback(Function<RNSResourceAdvertisement, Boolean> callback) { resourceCallback = callback; }
     @Override public RNSDestination asDestination()                                 { return new StubDestination(this); }
 }

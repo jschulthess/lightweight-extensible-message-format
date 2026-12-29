@@ -127,4 +127,16 @@ class StorageTest {
         restarted.enablePropagation();
         assertTrue(restarted.hasPeer(hash));
     }
+
+    @Test
+    @DisplayName("stop() saves the state, even in an interrupted thread")
+    void stopSavesState() {
+        LXMRouter router = router();
+        byte[] hash = RNS.randomBytes(16);
+        router.updateStampCost(hash, 9.5);
+        Thread.currentThread().interrupt();
+        router.stop();
+        assertTrue(Thread.interrupted());
+        assertEquals(9.5, router().getOutboundStampCost(hash));
+    }
 }

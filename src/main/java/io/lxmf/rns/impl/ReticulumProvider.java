@@ -116,6 +116,9 @@ public final class ReticulumProvider implements RNSProvider {
                                       Consumer<RNSResource> callback,
                                       Consumer<RNSResource> progressCallback,
                                       boolean autoCompress) {
+        if (!(link instanceof LinkAdapter) || ((LinkAdapter) link).getNative() == null) {
+            throw new IllegalArgumentException("createResource requires a LinkAdapter with a native link");
+        }
         Link nativeLink = ((LinkAdapter) link).getNative();
         Consumer<Resource> nativeCb = callback != null
                 ? r -> callback.accept(new ResourceAdapter(r)) : null;

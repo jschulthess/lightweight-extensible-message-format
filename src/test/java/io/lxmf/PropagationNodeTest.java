@@ -76,6 +76,7 @@ class PropagationNodeTest {
     @BeforeEach
     void setup() {
         rns = TestProvider.install();
+        rns.recordResources();
         rns.links.clear();
         rns.destinations.clear();
         rns.pathsKnown = true;
@@ -84,6 +85,7 @@ class PropagationNodeTest {
     @AfterEach
     void cleanup() {
         rns.pathsKnown = false;
+        rns.setResourceHandler(null);
         rns.appData.clear();
     }
 
@@ -169,8 +171,8 @@ class PropagationNodeTest {
     @Test
     void acceptsResourcesUpToSyncLimit() {
         StubLink link = new Node("node", new StubIdentity()).inboundLink(null);
-        assertTrue(link.resourceFilter.test(1_000_000));
-        assertFalse(link.resourceFilter.test(1_000_001));
+        assertTrue(link.accepts(1_000_000));
+        assertFalse(link.accepts(1_000_001));
     }
 
     @Test
@@ -317,7 +319,7 @@ class PropagationNodeTest {
         for (int i = 0; i < LXMRouter.MAX_INBOUND_SYNCS; i++) {
             StubLink link = node.inboundLink(new StubIdentity());
             assertEquals(true, offer(node, link, transientId(blob)));
-            assertTrue(link.resourceFilter.test(1000));
+            assertTrue(link.accepts(1000));
             busy.add(link);
         }
         StubLink late = node.inboundLink(new StubIdentity());

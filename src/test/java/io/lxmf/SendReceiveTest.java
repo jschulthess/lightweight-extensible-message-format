@@ -62,6 +62,7 @@ class SendReceiveTest {
     @BeforeEach
     void setup() {
         rns = TestProvider.install();
+        rns.recordResources();
         rns.links.clear();
         rns.pathsKnown = true;
     }
@@ -69,6 +70,7 @@ class SendReceiveTest {
     @AfterEach
     void cleanup() {
         rns.pathsKnown = false;
+        rns.setResourceHandler(null);
         rns.appData.clear();
     }
 
@@ -170,8 +172,8 @@ class SendReceiveTest {
         assertNotNull(outbound.getLink());
 
         StubLink link = bob.inboundLink();
-        assertTrue(link.resourceFilter.test(LXMRouter.DELIVERY_LIMIT * 1000L));
-        assertFalse(link.resourceFilter.test(LXMRouter.DELIVERY_LIMIT * 1000L + 1));
+        assertTrue(link.accepts(LXMRouter.DELIVERY_LIMIT * 1000L));
+        assertFalse(link.accepts(LXMRouter.DELIVERY_LIMIT * 1000L + 1));
         StubResource inbound = new StubResource(outbound.getData(), link, null);
         link.resourceStartCallback.onResourceStart(inbound);
         inbound.conclude(RNSResource.COMPLETE);

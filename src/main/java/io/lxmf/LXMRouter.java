@@ -16,7 +16,6 @@ import org.msgpack.core.MessageUnpacker;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -102,6 +101,7 @@ public class LXMRouter {
     private static final int JOB_LINKS_INTERVAL     = 1;
     private static final int JOB_TRANSIENT_INTERVAL = 60;
     private static final int JOB_STORE_INTERVAL     = 120;
+    private static final int JOB_SAVE_INTERVAL      = 120;
     private static final int JOB_PEERSYNC_INTERVAL  = 6;
     private static final int JOB_PEERINGEST_INTERVAL= JOB_PEERSYNC_INTERVAL;
     private static final int JOB_ROTATE_INTERVAL    = 56 * JOB_PEERINGEST_INTERVAL;
@@ -265,6 +265,9 @@ public class LXMRouter {
     private final ReentrantLock costFileLock           = new ReentrantLock();
     private final ReentrantLock ticketFileLock         = new ReentrantLock();
     private final ReentrantLock stampGenLock           = new ReentrantLock();
+
+    /** Hash of the content last written to each state file. */
+    private final Map<String, byte[]> writtenState = new HashMap<>();
 
     private volatile boolean exitHandlerRunning = false;
     private int processingCount = 0;
@@ -488,8 +491,6 @@ public class LXMRouter {
                 RNS.LOG_DEBUG);
         outboundStampCosts.put(destinationHash, new StampCostEntry(
                 System.currentTimeMillis() / 1000.0, stampCost));
-        Thread t = new Thread(this::saveOutboundStampCosts);
-        t.setDaemon(true); t.start();
     }
 
     // ── Ticket management ─────────────────────────────────────────────────────
@@ -583,6 +584,7 @@ public class LXMRouter {
         try {
             new File(storagePath).mkdirs();
             new File(messagePath).mkdirs();
+            AtomicFile.removeLeftovers(Paths.get(messagePath));
 
             propagationEntries.clear();
 
@@ -602,6 +604,10 @@ public class LXMRouter {
                             double stampVal    = StampCost.quantize(Double.parseDouble(parts[2]));
                             String filePath    = messagePath + "/" + filename;
                             long   size        = new File(filePath).length();
+                            if (size < LXMessage.LXMF_OVERHEAD + LXStamper.STAMP_SIZE) {
+                                RNS.log("Ignoring incomplete message file " + filename, RNS.LOG_WARNING);
+                                continue;
+                            }
                             try (FileInputStream fis = new FileInputStream(filePath)) {
                                 byte[] destHash = new byte[LXMessage.DESTINATION_LENGTH];
                                 fis.read(destHash);
@@ -1209,6 +1215,9 @@ public class LXMRouter {
             List<LXStamper.ValidatedPnStamp> validated = validateStamps(messages);
             for (LXStamper.ValidatedPnStamp v : validated) {
                 lxmfPropagation(v.lxmData, null, v.value, v.stamp);
+                // Without a proof, the client sends a message again that could not be stored
+                if (!locallyProcessedTransientIds.containsKey(v.transientId)
+                        && !hasPropagationEntry(v.transientId)) return;
                 clientPropagationMessagesReceived++;
             }
 
@@ -1584,8 +1593,14 @@ public class LXMRouter {
                 double value = StampCost.quantize(stampValue);
                 String filename = RNS.hexrep(transientId, false) + "_" + received + "_" + value;
                 String filePath = messagePath + "/" + filename;
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(filePath)) {
-                    fos.write(stampedData);
+                try {
+                    AtomicFile.write(Paths.get(filePath), stampedData, false);
+                } catch (IOException e) {
+                    // Allow another attempt, since the message would be lost otherwise
+                    locallyProcessedTransientIds.remove(transientId);
+                    RNS.log("Could not store propagated message " + RNS.prettyhexrep(transientId) + ": " + e,
+                            RNS.LOG_ERROR);
+                    return false;
                 }
                 PropagationEntry entry = new PropagationEntry(destHash, filePath, received, stampedData.length, value);
                 propagationEntries.put(transientId, entry);
@@ -2083,6 +2098,10 @@ public class LXMRouter {
             if (propagationNode) syncPeers();
             cleanThrottledPeers();
         }
+        if (processingCount % JOB_SAVE_INTERVAL == 0) {
+            cleanOutboundStampCosts();
+            startDaemon(this::saveState, "lxmf-save-state");
+        }
     }
 
     void flushQueues() {
@@ -2146,6 +2165,7 @@ public class LXMRouter {
 
     private void loadPersistedState() {
         new File(storagePath).mkdirs();
+        AtomicFile.removeLeftovers(Paths.get(storagePath));
         loadLocalDeliveries();
         loadLocallyProcessed();
         loadOutboundStampCosts();
@@ -2164,6 +2184,7 @@ public class LXMRouter {
             }
         } catch (Exception e) {
             RNS.log("Could not load local deliveries: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         }
     }
 
@@ -2179,6 +2200,7 @@ public class LXMRouter {
             }
         } catch (Exception e) {
             RNS.log("Could not load locally processed: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         }
     }
 
@@ -2201,6 +2223,7 @@ public class LXMRouter {
             saveOutboundStampCosts();
         } catch (Exception e) {
             RNS.log("Could not load outbound stamp costs: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         } finally {
             costFileLock.unlock();
         }
@@ -2233,6 +2256,7 @@ public class LXMRouter {
             }
         } catch (Exception e) {
             RNS.log("Could not load available tickets: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         } finally {
             ticketFileLock.unlock();
         }
@@ -2260,12 +2284,14 @@ public class LXMRouter {
             for (int i = 0; i < count; i++) {
                 byte[] peerBytes = up.readPayload(up.unpackBinaryHeader());
                 LXMPeer peer = LXMPeer.fromBytes(peerBytes, this);
-                if (peer != null && peer.identity != null) {
+                // An identity that isn't known yet is looked up again when syncing
+                if (peer != null) {
                     peers.put(peer.destinationHash, peer);
                 }
             }
         } catch (Exception e) {
             RNS.log("Could not load peers: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         }
         for (byte[] sp : staticPeers) {
             if (!peers.containsKey(sp)) {
@@ -2297,23 +2323,44 @@ public class LXMRouter {
             }
         } catch (Exception e) {
             RNS.log("Could not load node stats: " + e.getMessage(), RNS.LOG_ERROR);
+            AtomicFile.setAside(f.toPath());
         }
+    }
+
+    /** Write a state file, unless this router has already written the same content. */
+    private void writeState(String filename, byte[] content) throws IOException {
+        synchronized (writtenState) {
+            byte[] hash = RNS.fullHash(content);
+            Path file = Paths.get(storagePath, filename);
+            if (Arrays.equals(hash, writtenState.get(filename)) && Files.exists(file)) return;
+            AtomicFile.write(file, content, true);
+            writtenState.put(filename, hash);
+        }
+    }
+
+    /** Save everything that must survive a crash. */
+    synchronized void saveState() {
+        saveLocallyDeliveredTransientIds();
+        saveTransientIds(locallyProcessedTransientIds, "locally_processed");
+        saveOutboundStampCosts();
+        saveAvailableTickets();
+        if (propagationNode) { savePeers(); saveNodeStats(); }
     }
 
     private void saveOutboundStampCosts() {
         costFileLock.lock();
         try {
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
-            packer.packMapHeader(outboundStampCosts.size());
-            for (Map.Entry<byte[], StampCostEntry> e : outboundStampCosts.entrySet()) {
+            // Pack a copy, since the header must match the number of entries
+            Map<byte[], StampCostEntry> costs = new LinkedHashMap<>(outboundStampCosts);
+            packer.packMapHeader(costs.size());
+            for (Map.Entry<byte[], StampCostEntry> e : costs.entrySet()) {
                 packer.packBinaryHeader(e.getKey().length); packer.writePayload(e.getKey());
                 packer.packArrayHeader(2);
                 packer.packDouble(e.getValue().timestamp);
                 if (e.getValue().cost == null) packer.packNil(); else packer.packDouble(e.getValue().cost);
             }
-            try (FileOutputStream fos = new FileOutputStream(storagePath + "/outbound_stamp_costs")) {
-                fos.write(packer.toByteArray());
-            }
+            writeState("outbound_stamp_costs", packer.toByteArray());
         } catch (Exception e) {
             RNS.log("Could not save outbound stamp costs: " + e.getMessage(), RNS.LOG_ERROR);
         } finally {
@@ -2340,9 +2387,7 @@ public class LXMRouter {
 
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
             LXMessage.packAnyValue(packer, stored);
-            try (FileOutputStream fos = new FileOutputStream(storagePath + "/available_tickets")) {
-                fos.write(packer.toByteArray());
-            }
+            writeState("available_tickets", packer.toByteArray());
         } catch (Exception e) {
             RNS.log("Could not save available tickets: " + e.getMessage(), RNS.LOG_ERROR);
         } finally {
@@ -2355,15 +2400,16 @@ public class LXMRouter {
     }
 
     private void saveTransientIds(Map<byte[], Double> transientIds, String filename) {
-        try {
-            MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
-            // Pack a copy, since the header must match the number of entries
-            LXMessage.packAnyValue(packer, new LinkedHashMap<>(transientIds));
-            try (FileOutputStream fos = new FileOutputStream(storagePath + "/" + filename)) {
-                fos.write(packer.toByteArray());
+        // Lock before copying, so that concurrent saves can't end with the older content
+        synchronized (writtenState) {
+            try {
+                MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
+                // Pack a copy, since the header must match the number of entries
+                LXMessage.packAnyValue(packer, new LinkedHashMap<>(transientIds));
+                writeState(filename, packer.toByteArray());
+            } catch (Exception e) {
+                RNS.log("Could not save " + filename + ": " + e.getMessage(), RNS.LOG_ERROR);
             }
-        } catch (Exception e) {
-            RNS.log("Could not save " + filename + ": " + e.getMessage(), RNS.LOG_ERROR);
         }
     }
 
@@ -2371,15 +2417,16 @@ public class LXMRouter {
         if (!propagationNode) return;
         try {
             List<byte[]> serializedPeers = new ArrayList<>();
-            for (LXMPeer p : peers.values()) serializedPeers.add(p.toBytes());
+            for (LXMPeer p : peers.values()) {
+                byte[] serialized = p.toBytes();
+                if (serialized != null) serializedPeers.add(serialized);
+            }
             MessageBufferPacker packer = MessagePack.newDefaultBufferPacker();
             packer.packArrayHeader(serializedPeers.size());
             for (byte[] pb : serializedPeers) {
                 packer.packBinaryHeader(pb.length); packer.writePayload(pb);
             }
-            try (FileOutputStream fos = new FileOutputStream(storagePath + "/peers")) {
-                fos.write(packer.toByteArray());
-            }
+            writeState("peers", packer.toByteArray());
         } catch (Exception e) {
             RNS.log("Could not save peers: " + e.getMessage(), RNS.LOG_ERROR);
         }
@@ -2394,9 +2441,7 @@ public class LXMRouter {
             packer.packString("client_propagation_messages_served");   packer.packLong(clientPropagationMessagesServed);
             packer.packString("unpeered_propagation_incoming");        packer.packLong(unpeeredPropagationIncoming);
             packer.packString("unpeered_propagation_rx_bytes");        packer.packLong(unpeeredPropagationRxBytes);
-            try (FileOutputStream fos = new FileOutputStream(storagePath + "/node_stats")) {
-                fos.write(packer.toByteArray());
-            }
+            writeState("node_stats", packer.toByteArray());
         } catch (Exception e) {
             RNS.log("Could not save node stats: " + e.getMessage(), RNS.LOG_ERROR);
         }
@@ -2473,13 +2518,11 @@ public class LXMRouter {
     // ── Shutdown ──────────────────────────────────────────────────────────────
 
     void exitHandler() {
+        if (exitHandlerRunning) return;
         exitHandlerRunning = true;
         RNS.log("LXMRouter exiting, saving state...", RNS.LOG_NOTICE);
-        saveLocallyDeliveredTransientIds();
-        saveTransientIds(locallyProcessedTransientIds, "locally_processed");
-        saveOutboundStampCosts();
-        saveAvailableTickets();
-        if (propagationNode) { savePeers(); saveNodeStats(); }
+        if (propagationNode) flushQueues();
+        saveState();
     }
 
     // ── Utility ───────────────────────────────────────────────────────────────

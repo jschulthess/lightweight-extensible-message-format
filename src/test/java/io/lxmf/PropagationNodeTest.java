@@ -415,4 +415,30 @@ class PropagationNodeTest {
         assertEquals("lxmd", peer.get("remote_impl"));
         assertEquals("1.3.2", peer.get("remote_vers"));
     }
+
+    @Test
+    @DisplayName("an upload that can't be stored is not confirmed, and accepted later")
+    void uploadWithFullDisk() throws Exception {
+        Node node = new Node("node", new StubIdentity());
+        Path store = node.storage.resolve("lxmf/messagestore"), moved = node.storage.resolve("moved");
+        byte[] data = bundle(stamped(RNS.randomBytes(16), 150));
+        Files.move(store, moved);
+        assertEquals(0, upload(node.inboundLink(null), data).proofs);
+        Files.move(moved, store);
+        assertEquals(1, upload(node.inboundLink(null), data).proofs);
+        assertEquals(1, node.storedFiles().length);
+    }
+
+    @Test
+    @DisplayName("messages queued for peers are offered after a restart")
+    void queuedMessagesSurviveExit() throws Exception {
+        Node node = new Node("node", new StubIdentity());
+        StubIdentity peer = new StubIdentity();
+        rns.remember(peer);
+        node.router.peer(peer.getHash(), params(1, 1));
+        upload(node.inboundLink(null), bundle(stamped(RNS.randomBytes(16), 150)));
+        node.router.exitHandler();
+        Node restarted = new Node("node", node.identity);
+        assertEquals(1, restarted.router.getPeer(peer.getHash()).getUnhandledMessages().size());
+    }
 }

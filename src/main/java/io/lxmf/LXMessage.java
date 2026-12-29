@@ -603,8 +603,8 @@ public class LXMessage {
     public String writeToDirectory(String directoryPath) {
         if (!isPacked()) pack();
         String filePath = directoryPath + "/" + RNS.hexrep(hash, false);
-        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(filePath)) {
-            fos.write(packedContainer());
+        try {
+            AtomicFile.write(java.nio.file.Paths.get(filePath), packedContainer(), true);
             return filePath;
         } catch (Exception e) {
             RNS.log("Error while writing LXMF message to file \"" + filePath + "\": " + e.getMessage(),

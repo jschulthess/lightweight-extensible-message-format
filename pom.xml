@@ -5,7 +5,7 @@
 
   <groupId>com.github.jschulthess</groupId>
   <artifactId>lightweight-extensible-message-format</artifactId>
-  <version>0.9.6</version>
+  <version>1.3.2</version>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

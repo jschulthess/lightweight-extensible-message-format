@@ -58,8 +58,8 @@ public final class LinkAdapter implements RNSLink {
 
     @Override
     public double noDataFor() {
-        // The native noDataFor() is in milliseconds and fails before the link has carried data
-        Instant since = link.getLastData() != null ? link.getLastData() : link.getActivatedAt();
+        // The native timer starts at the epoch, so count from the activation until the link has carried data
+        Instant since = Instant.EPOCH.equals(link.getLastData()) ? link.getActivatedAt() : link.getLastData();
         return since != null ? Duration.between(since, Instant.now()).toMillis() / 1000.0 : 0;
     }
 
@@ -90,14 +90,6 @@ public final class LinkAdapter implements RNSLink {
                         Consumer<RNSLinkRequestReceipt> responseCallback,
                         Consumer<RNSLinkRequestReceipt> failedCallback,
                         Consumer<RNSLinkRequestReceipt> progressCallback) {
-        byte[] encoded;
-        try {
-            encoded = MsgPackHelper.pack(data);
-        } catch (Exception e) {
-            if (failedCallback != null) failedCallback.accept(null);
-            return;
-        }
-
         Consumer<io.reticulum.link.RequestReceipt> nativeResponse = responseCallback != null
                 ? r -> responseCallback.accept(new RequestReceiptAdapter(r)) : null;
         Consumer<io.reticulum.link.RequestReceipt> nativeFailed = failedCallback != null
@@ -107,7 +99,7 @@ public final class LinkAdapter implements RNSLink {
 
         // The native default for a null timeout throws, so apply the reference's default here
         long timeout = link.getRtt() * link.getTrafficTimeoutFactor() + RESPONSE_GRACE_MS;
-        link.request(path, encoded, nativeResponse, nativeFailed, nativeProgress, timeout);
+        link.request(path, data, nativeResponse, nativeFailed, nativeProgress, timeout);
     }
 
     @Override

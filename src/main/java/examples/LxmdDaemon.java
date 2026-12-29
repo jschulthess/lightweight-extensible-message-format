@@ -47,6 +47,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.stream.Stream;
 
 /**
  * LXM Daemon — Java equivalent of the Python {@code lxmd.py} utility.
@@ -70,6 +71,13 @@ import java.util.concurrent.*;
  *   -v, --verbose         increase log verbosity (repeatable)
  *   -q, --quiet           decrease log verbosity (repeatable)
  *   -s, --service         log to file instead of stdout
+ *   --status              display the status of a propagation node
+ *   --peers               display the peers of a propagation node
+ *   --sync HASH           make a propagation node sync with this peer
+ *   -b HASH, --break HASH make a propagation node break peering with this peer
+ *   -r HASH, --remote HASH  propagation node to query or control, by default the one of this config
+ *   --identity PATH       identity for remote requests, by default the one of this config
+ *   --timeout SECONDS     timeout for remote requests
  *   --exampleconfig       print example config to stdout and exit
  *   --version             print the version and exit
  * </pre>
@@ -78,6 +86,7 @@ public class LxmdDaemon {
 
     private static final int DEFERRED_JOBS_DELAY_S = 10;
     private static final int JOBS_INTERVAL_S       = 5;
+    private static final int REMOTE_STOP_TIMEOUT_MS = 2000;
 
     // ── Active configuration keys ─────────────────────────────────────────────
     private static final String CFG_DISPLAY_NAME                     = "displayName";
@@ -139,6 +148,13 @@ public class LxmdDaemon {
         int     quietness    = 0;
         boolean service      = false;
         boolean exampleCfg   = false;
+        boolean status       = false;
+        boolean peers        = false;
+        String  sync         = null;
+        String  unpeer       = null;
+        String  remote       = null;
+        String  identityFile = null;
+        double  timeout      = 0;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -154,6 +170,15 @@ public class LxmdDaemon {
                 case "--quiet":        quietness++;              break;
                 case "-s":
                 case "--service":      service      = true;      break;
+                case "--status":       status       = true;      break;
+                case "--peers":        peers        = true;      break;
+                case "--sync":         sync         = args[++i]; break;
+                case "-b":
+                case "--break":        unpeer       = args[++i]; break;
+                case "-r":
+                case "--remote":       remote       = args[++i]; break;
+                case "--identity":     identityFile = args[++i]; break;
+                case "--timeout":      timeout      = Double.parseDouble(args[++i]); break;
                 case "--exampleconfig": exampleCfg  = true;      break;
                 case "--version":
                     System.out.println("lxmd (Java) " + LXMF.VERSION);
@@ -170,7 +195,99 @@ public class LxmdDaemon {
             return;
         }
 
+        if (status || peers || sync != null || unpeer != null) {
+            // Keep the log out of the output, and only show warnings by default
+            PrintStream out = System.out;
+            System.setOut(System.err);
+            setLogLevel(2 + verbosity - quietness);
+            int exitCode = 0;
+            try {
+                out.println(remoteCommand(configDir, rnsConfigDir, status, peers, sync, unpeer, remote, identityFile, timeout));
+            } catch (LxmdControl.Failure e) {
+                System.err.println(e.getMessage());
+                exitCode = e.exitCode;
+            }
+            out.flush();
+            // The shutdown hooks could block like stop(), and there is no state to save
+            Runtime.getRuntime().halt(exitCode);
+        }
+
         programSetup(configDir, rnsConfigDir, runPn, onInbound, verbosity, quietness, service);
+    }
+
+    // ── Remote commands ───────────────────────────────────────────────────────
+
+    private static String remoteCommand(String configDir, String rnsConfigDir, boolean status, boolean peers,
+                                        String sync, String unpeer, String remote, String identityFile,
+                                        double timeout) throws Exception {
+        boolean query  = status || peers;
+        byte[] target  = query ? null : LxmdControl.parseHash(sync != null ? sync : unpeer, "peer");
+        byte[] node    = remote != null ? LxmdControl.parseHash(remote, "remote") : null;
+        if (timeout <= 0) timeout = query ? 5 : 10;
+
+        if (identityFile == null) {
+            if (configDir == null) configDir = defaultConfigDir();
+            if (!Files.isDirectory(Paths.get(configDir)))
+                throw new LxmdControl.Failure(LxmdControl.EXIT_NO_CONFIG, "Configuration directory " + configDir + " does not exist");
+            identityFile = configDir + "/identity";
+        }
+        if (!Files.isRegularFile(Paths.get(identityFile)))
+            throw new LxmdControl.Failure(LxmdControl.EXIT_NO_IDENTITY, "Identity file " + identityFile + " not found");
+        Identity nativeIdentity = Identity.fromFile(Paths.get(identityFile));
+        if (nativeIdentity == null)
+            throw new LxmdControl.Failure(4, "Could not load the identity from " + identityFile);
+        RNSIdentity own = new IdentityAdapter(nativeIdentity);
+
+        // A running node locks its Reticulum directory, so work on a copy of the configuration
+        Path tempDir   = Files.createTempDirectory("lxmd");
+        Path rnsConfig = Paths.get(rnsConfigDir(rnsConfigDir), "config.yml");
+        if (Files.isRegularFile(rnsConfig)) Files.copy(rnsConfig, tempDir.resolve("config.yml"));
+        Reticulum reticulum = startReticulum(tempDir.toString());
+        try {
+            return sendCommand(own, LxmdControl.resolveNode(node, own), status, peers, sync != null, target, timeout);
+        } finally {
+            // Stopping blocks as long as a connection to a shared instance is being retried
+            Thread stop = new Thread(reticulum::stop);
+            stop.setDaemon(true);
+            stop.start();
+            stop.join(REMOTE_STOP_TIMEOUT_MS);
+            try (Stream<Path> files = Files.walk(tempDir)) {
+                files.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
+    private static String sendCommand(RNSIdentity own, RNSIdentity nodeIdentity, boolean status, boolean peers,
+                                      boolean sync, byte[] target, double timeout) throws LxmdControl.Failure {
+        if (status || peers) {
+            Object stats = LxmdControl.request(own, nodeIdentity, LXMRouter.STATS_GET_PATH, null, timeout, "Getting lxmd statistics");
+            if (!(stats instanceof Map))
+                throw new LxmdControl.Failure(LxmdControl.EXIT_INVALID_DATA, "Unexpected response: " + stats);
+            return LxmdControl.formatStatus((Map<?, ?>) stats, status, peers, System.currentTimeMillis() / 1000.0);
+        }
+        if (sync) {
+            LxmdControl.request(own, nodeIdentity, LXMRouter.SYNC_REQUEST_PATH, target, timeout, "Requesting lxmd peer sync");
+            return "Sync requested for peer " + RNS.prettyhexrep(target);
+        }
+        LxmdControl.request(own, nodeIdentity, LXMRouter.UNPEER_REQUEST_PATH, target, timeout, "Requesting lxmd peering break");
+        return "Broke peering with " + RNS.prettyhexrep(target);
+    }
+
+    private static String defaultConfigDir() {
+        Path etcLxmd = Paths.get("/etc/lxmd");
+        return Files.isDirectory(etcLxmd) && Files.isRegularFile(etcLxmd.resolve("config.properties"))
+                ? etcLxmd.toString()
+                : Paths.get(System.getProperty("user.home"), ".lxmd").toString();
+    }
+
+    private static String rnsConfigDir(String configured) {
+        return configured != null ? configured : System.getProperty("user.home") + "/.reticulum";
+    }
+
+    private static Reticulum startReticulum(String directory) throws Exception {
+        Reticulum reticulum = new Reticulum(directory);
+        RNS.initialize(new ReticulumProvider(Transport.start(reticulum)));
+        return reticulum;
     }
 
     // ── Daemon setup ──────────────────────────────────────────────────────────
@@ -179,14 +296,7 @@ public class LxmdDaemon {
                                       String onInbound, int verbosity, int quietness,
                                       boolean service) throws Exception {
         // Resolve config directory
-        if (configDir == null) {
-            String home = System.getProperty("user.home");
-            Path etcLxmd  = Paths.get("/etc/lxmd");
-            Path homeLxmd = Paths.get(home, ".lxmd");
-            configDir = Files.isDirectory(etcLxmd) && Files.isRegularFile(etcLxmd.resolve("config.properties"))
-                    ? etcLxmd.toString()
-                    : homeLxmd.toString();
-        }
+        if (configDir == null) configDir = defaultConfigDir();
 
         configFilePath = configDir + "/config.properties";
         ignoredPath    = configDir + "/ignored";
@@ -226,10 +336,7 @@ public class LxmdDaemon {
 
         // Start Reticulum
         System.out.println("Substantiating Reticulum...");
-        Reticulum reticulum = new Reticulum(rnsConfigDir != null ? rnsConfigDir
-                : System.getProperty("user.home") + "/.reticulum");
-        Transport transport = Transport.start(reticulum);
-        RNS.initialize(new ReticulumProvider(transport));
+        startReticulum(rnsConfigDir(rnsConfigDir));
 
         // Load or create primary identity
         Path idPath = Paths.get(identityPath);
@@ -549,7 +656,7 @@ public class LxmdDaemon {
         return result;
     }
 
-    private static byte[] hexToBytes(String hex) {
+    static byte[] hexToBytes(String hex) {
         int len = hex.length();
         byte[] data = new byte[len / 2];
         for (int i = 0; i < len; i += 2) {
@@ -677,6 +784,8 @@ public class LxmdDaemon {
     // ── Help ──────────────────────────────────────────────────────────────────
 
     private static void printUsage() {
-        System.err.println("Usage: LxmdDaemon [--config DIR] [--rnsconfig DIR] [-p] [-i PATH] [-v] [-q] [-s] [--exampleconfig] [--version]");
+        System.err.println("Usage: LxmdDaemon [--config DIR] [--rnsconfig DIR] [-p] [-i PATH] [-v] [-q] [-s]\n"
+            + "                  [--status] [--peers] [--sync HASH] [--break HASH] [--remote HASH] [--identity PATH] [--timeout SECONDS]\n"
+            + "                  [--exampleconfig] [--version]");
     }
 }

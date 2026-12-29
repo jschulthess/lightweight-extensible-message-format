@@ -96,6 +96,10 @@ public class LXMRouter {
     public static final int PR_ALL_MESSAGES      = 0x00;
 
     // Control/stats request paths
+    /** Costs of the network stamps for links to delivery and propagation destinations. */
+    public static final double DELIVERY_LINK_COST    = 3.25;
+    public static final double PROPAGATION_LINK_COST = 3.25;
+
     public static final String STATS_GET_PATH   = "/pn/get/stats";
     public static final String SYNC_REQUEST_PATH  = "/pn/peer/sync";
     public static final String UNPEER_REQUEST_PATH = "/pn/peer/unpeer";
@@ -320,6 +324,7 @@ public class LXMRouter {
 
         propagationDestination = RNS.createDestination(this.identity,
                 RNSDestination.IN, RNSDestination.SINGLE, LXMF.APP_NAME, "propagation");
+        propagationDestination.setLinkCost(PROPAGATION_LINK_COST);
         propagationDestination.setDefaultAppData(this::getPropagationNodeAppData);
 
         RNS.registerAnnounceHandler(new LXMFDeliveryAnnounceHandler(this));
@@ -415,6 +420,7 @@ public class LXMRouter {
         RNSDestination dest = RNS.createDestination(identity,
                 RNSDestination.IN, RNSDestination.SINGLE, LXMF.APP_NAME, "delivery");
         dest.enableRatchets(ratchetPath + "/" + RNS.hexrep(dest.getHash(), false) + ".ratchets");
+        dest.setLinkCost(DELIVERY_LINK_COST);
         dest.setPacketCallback(this::deliveryPacket);
         dest.setLinkEstablishedCallback(this::deliveryLinkEstablished);
         dest.setDisplayName(displayName);
@@ -2533,6 +2539,8 @@ public class LXMRouter {
         Thread t = new Thread(() -> {
             try { Thread.sleep(NODE_ANNOUNCE_DELAY * 1000L); } catch (InterruptedException e) { return; }
             propagationDestination.announce(getPropagationNodeAppData(), null);
+            // The node's own identity is always allowed, so this checks for other nodes or operators
+            if (controlDestination != null && controlAllowedList.size() > 1) controlDestination.announce(null, null);
         });
         t.setDaemon(true); t.start();
     }

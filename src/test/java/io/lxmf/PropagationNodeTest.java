@@ -443,4 +443,10 @@ class PropagationNodeTest {
         Node restarted = new Node("node", node.identity);
         assertEquals(1, restarted.router.getPeer(peer.getHash()).getUnhandledMessages().size());
     }
+
+    @Test
+    @DisplayName("announces the link cost of the Python reference")
+    void announcesLinkCost() {
+        assertEquals(3.25, new Node("cost", new StubIdentity()).destination.linkCost);
+    }
 }

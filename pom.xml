@@ -10,7 +10,7 @@
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>11</maven.compiler.release>
-    <reticulum.version>f4afb86</reticulum.version>
+    <reticulum.version>9cee27e</reticulum.version>
   </properties>
 
   <dependencyManagement>

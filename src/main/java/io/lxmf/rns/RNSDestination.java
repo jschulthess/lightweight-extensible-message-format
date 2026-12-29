@@ -75,6 +75,9 @@ public interface RNSDestination {
 
     void setStampCost(Double cost);
 
+    /** Announce the proof-of-work cost for link requests. Ignored if the network stack has no network stamps. */
+    default void setLinkCost(double cost) {}
+
     // ── Callbacks ─────────────────────────────────────────────────────────────
 
     /**

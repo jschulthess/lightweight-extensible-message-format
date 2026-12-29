@@ -19,6 +19,7 @@ public final class StubDestination implements RNSDestination {
 
     private String displayName;
     private Double stampCost;
+    public Double linkCost;
     private RNSLink link;
 
     /** Callbacks registered by the code under test; invoke them to simulate inbound traffic. */
@@ -62,6 +63,11 @@ public final class StubDestination implements RNSDestination {
     @Override
     public int getDirection() {
         return IN;
+    }
+
+    @Override
+    public void setLinkCost(double cost) {
+        linkCost = cost;
     }
 
     @Override

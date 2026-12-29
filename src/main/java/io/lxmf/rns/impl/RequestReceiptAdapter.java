@@ -7,9 +7,8 @@ import io.reticulum.link.RequestReceipt;
 /**
  * Wraps a native {@link RequestReceipt} as an {@link RNSLinkRequestReceipt}.
  *
- * <p>The native receipt carries {@code byte[]} for both request data and response, while LXMF
- * expects {@code Object}.  The response bytes are msgpack-decoded here (they were encoded by
- * {@link DestinationAdapter}'s request-handler wrapper on the server side).
+ * <p>The native receipt carries the response as packed bytes, while LXMF expects a plain
+ * value, so it is unpacked here.
  */
 public final class RequestReceiptAdapter implements RNSLinkRequestReceipt {
 

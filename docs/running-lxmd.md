@@ -52,6 +52,14 @@ No separate build step needed; Maven resolves the classpath automatically.
 | `-v`, `--verbose` | Increase log verbosity (repeatable) |
 | `-q`, `--quiet` | Decrease log verbosity (repeatable) |
 | `-s`, `--service` | Log to `<configdir>/logfile` instead of stdout |
+| `--status` | Display the status of a propagation node |
+| `--peers` | Display the peers of a propagation node |
+| `--sync HASH` | Make a propagation node sync with this peer now |
+| `-b HASH`, `--break HASH` | Make a propagation node break peering with this peer |
+| `-r HASH`, `--remote HASH` | Propagation node to query or control (default: the one of this config directory) |
+| `--identity PATH` | Identity file for remote requests (default: the one of this config directory) |
+| `--timeout SECONDS` | Timeout for remote requests (default: 5 for `--status` and `--peers`, otherwise 10) |
+| `--version` | Print the version and exit |
 | `--exampleconfig` | Print a fully-commented example config to stdout and exit |
 
 ---
@@ -159,6 +167,23 @@ java -jar target/*-lxmd.jar --config /etc/lxmd --rnsconfig /etc/reticulum
 ```bash
 java -jar target/*-lxmd.jar -v -v
 ```
+
+### Query or control a Propagation Node
+
+```bash
+java -jar target/*-lxmd.jar --status --peers
+java -jar target/*-lxmd.jar --status --remote <destination hash> --identity /path/to/identity
+```
+
+Without `--remote`, the commands address the node of the config directory. A node only
+answers its own identity and those listed in `propagation.control_allowed`. Requests
+from other identities get no answer and end in a timeout.
+
+The commands connect with the interfaces of the Reticulum configuration, so the node
+must be reachable through one of them. A Java node can't be reached through a shared
+instance yet, because `reticulum-network-stack` 1.7.2 closes such connections at once.
+To query a node on the same machine, give the node a `TCPServerInterface` and use
+`--rnsconfig` with a configuration that has a matching `TCPClientInterface`.
 
 ---
 

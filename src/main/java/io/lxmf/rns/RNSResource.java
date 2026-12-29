@@ -27,6 +27,9 @@ public interface RNSResource {
     /** The reassembled payload bytes; only valid when status is {@link #COMPLETE}. */
     byte[] getData();
 
+    /** Stop the transfer. */
+    void cancel();
+
     /** Register a callback to be called when the transfer concludes (any status). */
     void setConcludedCallback(java.util.function.Consumer<RNSResource> callback);
 }

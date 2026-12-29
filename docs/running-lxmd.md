@@ -51,7 +51,7 @@ No separate build step needed; Maven resolves the classpath automatically.
 | `-i PATH`, `--on-inbound PATH` | External program to run when a message is received |
 | `-v`, `--verbose` | Increase log verbosity (repeatable) |
 | `-q`, `--quiet` | Decrease log verbosity (repeatable) |
-| `-s`, `--service` | Log to file instead of stdout |
+| `-s`, `--service` | Log to `<configdir>/logfile` instead of stdout |
 | `--exampleconfig` | Print a fully-commented example config to stdout and exit |
 
 ---
@@ -65,13 +65,16 @@ On first run, a default `config.properties` is created in the config directory
 java -jar target/*-lxmd.jar --exampleconfig
 ```
 
-The file uses flat `section.key = value` syntax:
+The file uses flat `section.key = value` syntax. Comments need a line of their own:
 
 ```properties
 # ── LXMF delivery destination ────────────────────────────────
 lxmf.display_name = My Node
 lxmf.announce_at_start = false
-# lxmf.announce_interval = 360     # minutes; omit to disable
+# Minutes between announces; omit to disable
+# lxmf.announce_interval = 360
+# Stamp cost (proof of work) requested from senders
+# lxmf.stamp_cost = 12
 
 # Maximum message size accepted directly from peers (kilobytes)
 lxmf.delivery_transfer_max_accepted_size = 1000
@@ -83,12 +86,31 @@ lxmf.delivery_transfer_max_accepted_size = 1000
 # ── Propagation Node ──────────────────────────────────────────
 propagation.enable_node = false
 propagation.announce_at_start = true
-propagation.announce_interval = 360   # minutes
+# Minutes between announces
+propagation.announce_interval = 360
 propagation.autopeer = true
 propagation.autopeer_maxdepth = 6
 # propagation.node_name = My Propagation Node
-# propagation.message_storage_limit = 500    # megabytes
+# Megabytes
+# propagation.message_storage_limit = 500
 # propagation.max_peers = 20
+
+# Costs may be fractional
+# propagation.propagation_stamp_cost_target = 22.5
+# propagation.propagation_stamp_cost_flexibility = 3.0
+# propagation.peering_cost = 23.2
+# propagation.remote_peering_cost_max = 31.5
+
+# Limits for syncs from other nodes
+# Minutes to refuse a node that delivered invalid stamps (at least 5)
+# propagation.propagation_stamp_throttle = 5
+# propagation.sequential_pn_stamp_validation = true
+# propagation.static_peers_bypass_sequential = true
+# propagation.max_inbound_syncs = 3
+
+# ── Logging ───────────────────────────────────────────────────
+# From 0 (critical) to 7 (extreme)
+logging.loglevel = 4
 ```
 
 ### Sidecar files

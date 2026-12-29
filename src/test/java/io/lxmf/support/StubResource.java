@@ -24,6 +24,9 @@ public final class StubResource implements RNSResource {
         concluded.accept(this);
     }
 
+    public boolean cancelled;
+
+    @Override public void cancel()          { cancelled = true; }
     @Override public int getStatus()        { return status; }
     @Override public RNSLink getLink()      { return link; }
     @Override public double getProgress()   { return 0; }

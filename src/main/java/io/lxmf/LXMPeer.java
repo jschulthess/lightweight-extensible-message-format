@@ -599,11 +599,18 @@ public class LXMPeer {
 
     // ── Metadata ──────────────────────────────────────────────────────────────
 
-    public String getName() {
-        if (!(metadata instanceof Map)) return null;
-        Object v = metadata.get(LXMF.PN_META_NAME);
+    public String getName() { return metadataText(LXMF.PN_META_NAME); }
+
+    /** Name of the software the peer runs, or null if unknown. */
+    public String getRemoteImplementation() { return metadataText(LXMF.PN_META_IMPL_NAME); }
+
+    /** Version of the software the peer runs, or null if unknown. */
+    public String getRemoteVersion() { return metadataText(LXMF.PN_META_VERSION); }
+
+    private String metadataText(int key) {
+        Object v = metadata != null ? metadata.get(key) : null;
         if (v instanceof byte[]) return new String((byte[]) v, java.nio.charset.StandardCharsets.UTF_8);
-        return null;
+        return v instanceof String ? (String) v : null;
     }
 
     // ── Serialization ─────────────────────────────────────────────────────────

@@ -120,6 +120,8 @@ public class LXMessage {
     public byte[]  hash;
     public byte[]  messageId;
     public byte[]  transientId;
+    /** Current transfer, if the message is sent as a resource. */
+    private volatile RNSResource resource;
     public byte[]  packed;
     public int     packedSize;
     public byte[]  propagationPacked;
@@ -821,7 +823,7 @@ public class LXMessage {
                 if (method == DIRECT) markDelivered(); else markPropagated();
             } else if (method == DIRECT && res.getStatus() == RNSResource.REJECTED) {
                 state = REJECTED;
-            } else if (state != CANCELLED) {
+            } else if (!isAborted()) {
                 link.teardown();
                 state = OUTBOUND;
             }
@@ -829,7 +831,17 @@ public class LXMessage {
 
         Consumer<RNSResource> progressCb = res -> progress = 0.10 + res.getProgress() * 0.90;
 
-        return RNS.createResource(data, link, cb, progressCb, autoCompress);
+        resource = RNS.createResource(data, link, cb, progressCb, autoCompress);
+        return resource;
+    }
+
+    /** Whether the message must not be sent again. */
+    private boolean isAborted() { return state == CANCELLED || state == REJECTED; }
+
+    /** Stop the transfer of a message that was cancelled or rejected. */
+    void cancelTransfer() {
+        RNSResource transfer = resource;
+        if (transfer != null) transfer.cancel();
     }
 
     private void markDelivered() {
@@ -855,7 +867,7 @@ public class LXMessage {
     }
 
     private void linkPacketTimedOut(RNSPacketReceipt receipt) {
-        if (state != CANCELLED) {
+        if (!isAborted()) {
             if (receipt != null) closeDeliveryLink(receipt.getDestination());
             this.state = OUTBOUND;
         }

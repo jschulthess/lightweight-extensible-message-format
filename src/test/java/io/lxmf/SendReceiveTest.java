@@ -280,6 +280,94 @@ class SendReceiveTest {
         assertEquals(LXMessage.SENT, sent.state);
     }
 
+    /** Alice, using a propagation node that asks for a low stamp cost. */
+    private Node propagationClient() {
+        LXMRouter node = new LXMRouter(new StubIdentity(), dir.resolve("node").toString(),
+                new LXMRouter.Builder().propagationCost(13));
+        StubIdentity nodeIdentity = new StubIdentity();
+        rns.remember(nodeIdentity);
+        rns.appData.put(ByteBuffer.wrap(nodeIdentity.getHash()), node.getPropagationNodeAppData());
+        Node alice = new Node("alice", new StubIdentity(), null);
+        alice.router.setOutboundPropagationNode(nodeIdentity.getHash());
+        return alice;
+    }
+
+    /** What a propagation node does when it receives an invalid stamp. */
+    private static void rejectStamp(StubLink link) {
+        byte[] signal = {(byte) 0x91, (byte) 0xcc, (byte) LXMPeer.ERROR_INVALID_STAMP};
+        link.packetCallback.onPacket(signal, new StubPacket(link.asDestination(), signal));
+        link.teardown();
+    }
+
+    private LXMessage upload(Node alice, Node bob, String content, List<LXMessage> failed) {
+        LXMessage m = message(alice, bob, content, LXMessage.PROPAGATED, false);
+        m.registerFailedCallback(failed::add);
+        alice.router.sendMessage(m);
+        return m;
+    }
+
+    @Test
+    @DisplayName("an upload that the propagation node rejects is not retried")
+    void rejectedUpload() throws Exception {
+        Node alice = propagationClient(), bob = new Node("bob", new StubIdentity(), null);
+        List<LXMessage> failed = new CopyOnWriteArrayList<>();
+        LXMessage m = upload(alice, bob, "hello", failed);
+        StubPacket packet = sentPacket(alice);
+
+        rejectStamp(rns.links.get(0));
+        await("rejection", () -> { alice.router.processOutbound(); return !failed.isEmpty(); });
+        packet.timeOut();
+        alice.router.processOutbound();
+        assertEquals(LXMessage.REJECTED, m.state);
+        assertEquals(List.of(m), failed);
+        assertTrue(alice.router.getPendingOutbound().isEmpty());
+    }
+
+    @Test
+    @DisplayName("only the rejected one of several uploads fails")
+    void rejectedUploadAmongOthers() throws Exception {
+        Node alice = propagationClient(), bob = new Node("bob", new StubIdentity(), null);
+        List<LXMessage> failed = new CopyOnWriteArrayList<>();
+        LXMessage bad = upload(alice, bob, "bad", failed), good = upload(alice, bob, "good", failed);
+        await("both uploads", () -> {
+            alice.router.processOutbound();
+            return !rns.links.isEmpty() && rns.links.get(0).packets.stream().filter(StubPacket::isSent).count() == 2;
+        });
+        rejectStamp(rns.links.get(0));
+        rns.links.get(0).packets.forEach(StubPacket::timeOut);
+        assertTrue(failed.isEmpty());
+
+        // Both are sent again, but one at a time
+        bad.nextDeliveryAttempt = good.nextDeliveryAttempt = 0;
+        await("retry", () -> {
+            alice.router.processOutbound();
+            bad.nextDeliveryAttempt = good.nextDeliveryAttempt = 0;
+            return rns.links.size() == 2 && !rns.links.get(1).packets.isEmpty();
+        });
+        alice.router.processOutbound();
+        assertEquals(1, rns.links.get(1).packets.size());
+        LXMessage first = bad.state == LXMessage.SENDING ? bad : good, second = first == bad ? good : bad;
+        rejectStamp(rns.links.get(1));
+        await("rejection", () -> { alice.router.processOutbound(); return !failed.isEmpty(); });
+        assertEquals(List.of(first), failed);
+        assertEquals(LXMessage.REJECTED, first.state);
+        assertNotEquals(LXMessage.REJECTED, second.state);
+    }
+
+    @Test
+    void cancelOutbound() throws Exception {
+        Node alice = propagationClient(), bob = new Node("bob", new StubIdentity(), null);
+        List<LXMessage> failed = new CopyOnWriteArrayList<>();
+        LXMessage m = upload(alice, bob, "x".repeat(2000), failed);
+        StubResource resource = sentResource(alice);
+        alice.router.cancelOutbound(m.messageId);
+        assertTrue(resource.cancelled);
+        resource.conclude(RNSResource.FAILED);
+        await("cancellation", () -> { alice.router.processOutbound(); return !failed.isEmpty(); });
+        assertEquals(LXMessage.CANCELLED, m.state);
+        assertTrue(alice.router.getPendingOutbound().isEmpty());
+    }
+
     @Test
     void propagatedMessageWithoutNodeFails() {
         Node alice = new Node("alice", new StubIdentity(), null);

@@ -35,6 +35,7 @@ class PropagationNodeTest {
 
     @TempDir Path dir;
     private TestProvider rns;
+    private List<byte[]> staticPeers = List.of();
 
     private final class Node {
         final StubIdentity identity;
@@ -47,7 +48,7 @@ class PropagationNodeTest {
             storage = dir.resolve(name);
             rns.remember(identity);
             router = new LXMRouter(identity, storage.toString(), new LXMRouter.Builder()
-                    .propagationCost(13).peeringCost(PEERING_COST).syncLimit(1000));
+                    .propagationCost(13).peeringCost(PEERING_COST).syncLimit(1000).staticPeers(staticPeers));
             router.enablePropagation();
             destination = rns.destinations.stream()
                     .filter(d -> d.getParentIdentity() == identity
@@ -179,12 +180,14 @@ class PropagationNodeTest {
         Node b = new Node("b", new StubIdentity());
         byte[] both = stamped(RNS.randomBytes(16), 150), first = stamped(RNS.randomBytes(16), 150),
                second = stamped(RNS.randomBytes(16), 150);
+        a.router.peer(b.hash(), params(1, PEERING_COST));
+        b.router.peer(a.hash(), params(1, PEERING_COST));
         StubLink client = a.inboundLink(null);
         for (byte[] blob : List.of(both, first, second)) upload(client, bundle(blob));
         upload(b.inboundLink(null), bundle(both));
+        a.router.flushQueues();
 
-        a.router.peer(b.hash(), params(1, PEERING_COST));
-        b.router.peer(a.hash(), params(1, PEERING_COST));
+        // Peers are restored from storage with their unhandled messages
         LXMPeer peerB = LXMPeer.fromBytes(peerOf(a, b), a.router);
         assertEquals(3, peerB.getUnhandledMessageCount());
         assertTrue(peerB.generatePeeringKey());
@@ -300,5 +303,116 @@ class PropagationNodeTest {
         Node restarted = new Node("node", node.identity);
         upload(restarted.inboundLink(null), bundle(small));
         assertFalse(restarted.router.hasPropagationEntry(transientId(small)));
+    }
+
+    @Test
+    @DisplayName("sync offers are postponed at the inbound sync limit, except from static peers")
+    void inboundSyncLimit() throws Exception {
+        StubIdentity fixed = new StubIdentity();
+        staticPeers = List.of(fixed.getHash());
+        Node node = new Node("node", new StubIdentity());
+        byte[] blob = stamped(RNS.randomBytes(16), 150);
+
+        List<StubLink> busy = new java.util.ArrayList<>();
+        for (int i = 0; i < LXMRouter.MAX_INBOUND_SYNCS; i++) {
+            StubLink link = node.inboundLink(new StubIdentity());
+            assertEquals(true, offer(node, link, transientId(blob)));
+            assertTrue(link.resourceFilter.test(1000));
+            busy.add(link);
+        }
+        StubLink late = node.inboundLink(new StubIdentity());
+        assertEquals(LXMPeer.ERROR_THROTTLED, offer(node, late, transientId(blob)));
+        assertEquals(true, offer(node, node.inboundLink(fixed), transientId(blob)));
+
+        // A failed transfer makes room again
+        StubResource failed = new StubResource(new byte[0], busy.get(0), null);
+        busy.get(0).resourceStartCallback.onResourceStart(failed);
+        failed.conclude(RNSResource.FAILED);
+        assertEquals(true, offer(node, late, transientId(blob)));
+    }
+
+    private static Object offer(Node node, StubLink link, byte[] transientId) {
+        byte[] id  = RNS.concat(node.hash(), link.getRemoteIdentity().getHash());
+        byte[] key = LXStamper.generateStamp(id, PEERING_COST, 0).stamp;
+        return node.request(LXMPeer.OFFER_REQUEST_PATH, link, Arrays.asList(key, List.of(transientId)));
+    }
+
+    @Test
+    void syncPoolPrefersFastAndUntriedPeers() {
+        LXMRouter router = new Node("node", new StubIdentity()).router;
+        List<LXMPeer> waiting = new java.util.ArrayList<>();
+        for (double rate : new double[]{10, 0, 30, 0, 20, 0}) {
+            LXMPeer p = new LXMPeer(router, RNS.randomBytes(16));
+            p.syncTransferRate = rate;
+            waiting.add(p);
+        }
+        assertEquals(List.of(waiting.get(2), waiting.get(4), waiting.get(1), waiting.get(3)),
+                LXMRouter.syncPool(waiting));
+    }
+
+    @Test
+    @DisplayName("one peer is synced at a time, and long unreachable ones are dropped")
+    void syncPeers() throws Exception {
+        Node node = new Node("node", new StubIdentity());
+        for (int i = 0; i < 4; i++) {
+            StubIdentity remote = new StubIdentity();
+            rns.remember(remote);
+            node.router.peer(remote.getHash(), params(1, 1));
+            assertTrue(node.router.getPeer(remote.getHash()).generatePeeringKey());
+        }
+        byte[] gone = RNS.randomBytes(16);
+        node.router.peer(gone, params(1, 1));
+        node.router.getPeer(gone).lastHeard = 1;
+        upload(node.inboundLink(null), bundle(stamped(RNS.randomBytes(16), 150)));
+        node.router.flushQueues();
+
+        node.router.syncPeers();
+        Thread.sleep(300);
+        assertEquals(1, rns.links.size());
+        assertFalse(node.router.hasPeer(gone));
+    }
+
+    @Test
+    @DisplayName("rotation drops the peers that accept the fewest messages")
+    void rotation() {
+        StubIdentity fixed = new StubIdentity();
+        staticPeers = List.of(fixed.getHash());
+        Node node = new Node("node", new StubIdentity());
+        List<byte[]> hashes = new java.util.ArrayList<>();
+        for (int i = 0; i < LXMRouter.MAX_PEERS - 1; i++) {
+            byte[] hash = RNS.randomBytes(16);
+            node.router.peer(hash, params(1, 1));
+            hashes.add(hash);
+            LXMPeer p = node.router.getPeer(hash);
+            p.lastSyncAttempt = 1;
+            p.offered  = 100;
+            p.outgoing = 40 + i;
+        }
+        node.router.getPeer(fixed.getHash()).lastSyncAttempt = 1;
+        node.router.getPeer(hashes.get(2)).offered = 0;
+
+        byte[] excess = RNS.randomBytes(16);
+        node.router.peer(excess, params(1, 1));
+        assertFalse(node.router.hasPeer(excess), "peer limit");
+
+        // Two places are kept free
+        node.router.rotatePeers();
+        assertFalse(node.router.hasPeer(hashes.get(0)));
+        assertFalse(node.router.hasPeer(hashes.get(1)));
+        for (byte[] hash : hashes.subList(2, hashes.size())) assertTrue(node.router.hasPeer(hash));
+        assertTrue(node.router.hasPeer(fixed.getHash()));
+    }
+
+    @Test
+    void statsIdentifyPeersByHash() {
+        LXMRouter router = new Node("node", new StubIdentity()).router;
+        byte[] hash = RNS.randomBytes(16);
+        router.peer(hash, new LXMRouter.PeerParams(1, 256, 10240, 13, 3, 1,
+                Map.of(LXMF.PN_META_IMPL_NAME, "lxmd", LXMF.PN_META_VERSION, "1.3.2")));
+        Map<?, ?> peers = (Map<?, ?>) router.compileStats().get("peers");
+        assertArrayEquals(hash, (byte[]) peers.keySet().iterator().next());
+        Map<?, ?> peer = (Map<?, ?>) peers.values().iterator().next();
+        assertEquals("lxmd", peer.get("remote_impl"));
+        assertEquals("1.3.2", peer.get("remote_vers"));
     }
 }

@@ -5,7 +5,9 @@ import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSRequestHandler;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -22,6 +24,7 @@ public final class StubDestination implements RNSDestination {
     /** Callbacks registered by the code under test; invoke them to simulate inbound traffic. */
     public PacketCallback packetCallback;
     public Consumer<RNSLink> linkEstablishedCallback;
+    public final Map<String, RNSRequestHandler> requestHandlers = new HashMap<>();
 
     private final RNSIdentity identity;
     private final int type;
@@ -120,7 +123,7 @@ public final class StubDestination implements RNSDestination {
     @Override
     public void registerRequestHandler(String path, RNSRequestHandler handler,
                                        int allowPolicy, List<byte[]> allowedList) {
-        // no-op
+        requestHandlers.put(path, handler);
     }
 
     @Override

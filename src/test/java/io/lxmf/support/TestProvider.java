@@ -34,6 +34,9 @@ public final class TestProvider implements RNSProvider {
     /** Links created through the provider, oldest first. */
     public final List<StubLink> links = new CopyOnWriteArrayList<>();
 
+    /** Destinations created through the provider, oldest first. */
+    public final List<StubDestination> destinations = new CopyOnWriteArrayList<>();
+
     /** Announce data returned by {@link #recallAppData(byte[])}. */
     public final Map<ByteBuffer, byte[]> appData = new ConcurrentHashMap<>();
 
@@ -102,7 +105,9 @@ public final class TestProvider implements RNSProvider {
     @Override
     public RNSDestination createDestination(RNSIdentity identity, int direction,
                                             int type, String... aspects) {
-        return new StubDestination(identity, type);
+        StubDestination destination = new StubDestination(identity, type);
+        destinations.add(destination);
+        return destination;
     }
 
     @Override

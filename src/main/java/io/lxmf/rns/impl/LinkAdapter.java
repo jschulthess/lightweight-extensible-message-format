@@ -51,6 +51,11 @@ public final class LinkAdapter implements RNSLink {
     }
 
     @Override
+    public RNSIdentity getRemoteIdentity() {
+        return link.getRemoteIdentity() != null ? new IdentityAdapter(link.getRemoteIdentity()) : null;
+    }
+
+    @Override
     public double noDataFor() {
         // The native noDataFor() is in milliseconds and fails before the link has carried data
         Instant since = link.getLastData() != null ? link.getLastData() : link.getActivatedAt();

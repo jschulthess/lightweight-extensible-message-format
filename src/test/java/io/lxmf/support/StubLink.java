@@ -18,16 +18,43 @@ public final class StubLink implements RNSLink {
     public final List<StubPacket>   packets   = new CopyOnWriteArrayList<>();
     public final List<StubResource> resources = new CopyOnWriteArrayList<>();
 
+    public final List<Request>      requests  = new CopyOnWriteArrayList<>();
+
+    /** Identity that the remote end has presented. */
+    public RNSIdentity remoteIdentity;
+
     public RNSDestination.PacketCallback packetCallback;
     public ResourceStartCallback resourceStartCallback;
     /** Null until the code under test accepts resources. */
     public LongPredicate resourceFilter;
+
+    /** A request sent over the link, which the test answers. */
+    public static final class Request {
+        public final String path;
+        public final Object data;
+        private final Consumer<RNSLinkRequestReceipt> callback;
+
+        Request(String path, Object data, Consumer<RNSLinkRequestReceipt> callback) {
+            this.path = path;
+            this.data = data;
+            this.callback = callback;
+        }
+
+        public void respond(Object response) {
+            callback.accept(new RNSLinkRequestReceipt() {
+                @Override public Object getResponse()  { return response; }
+                @Override public RNSLink getLink()     { return null; }
+                @Override public double getProgress()  { return 1; }
+            });
+        }
+    }
 
     private final byte[] linkId = RNS.randomBytes(16);
     private volatile int status = ACTIVE;
 
     @Override public int getStatus()                 { return status; }
     @Override public byte[] getLinkId()              { return linkId; }
+    @Override public RNSIdentity getRemoteIdentity() { return remoteIdentity; }
     @Override public double noDataFor()              { return 0; }
     @Override public double getEstablishmentRate()   { return 0; }
     @Override public void teardown()                 { status = CLOSED; }
@@ -42,13 +69,15 @@ public final class StubLink implements RNSLink {
     @Override
     public void request(String path, Object data, Consumer<RNSLinkRequestReceipt> response,
                         Consumer<RNSLinkRequestReceipt> failed, Consumer<RNSLinkRequestReceipt> progress) {
-        throw new UnsupportedOperationException("request not supported in tests");
+        requests.add(new Request(path, data, response));
     }
 
     @Override
     public RNSResource sendResource(byte[] data, Consumer<RNSResource> callback,
                                     Consumer<RNSResource> progressCallback, boolean autoCompress) {
-        throw new UnsupportedOperationException("sendResource not supported in tests");
+        StubResource resource = new StubResource(data, this, callback);
+        resources.add(resource);
+        return resource;
     }
 
     @Override public void setPacketCallback(RNSDestination.PacketCallback callback) { packetCallback = callback; }

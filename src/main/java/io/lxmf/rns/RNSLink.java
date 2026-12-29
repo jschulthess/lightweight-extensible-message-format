@@ -22,6 +22,9 @@ public interface RNSLink {
     /** The 16-byte link identifier. */
     byte[] getLinkId();
 
+    /** The identity of the remote end, or null if it hasn't identified itself. */
+    RNSIdentity getRemoteIdentity();
+
     /** Seconds since data was last exchanged on this link. */
     double noDataFor();
 

@@ -148,7 +148,7 @@ public final class DestinationAdapter implements RNSDestination {
                         ? new IdentityAdapter(req.getRemoteIdentity()) : null;
                 double requestedAt = req.getRequestedAt().toEpochMilli() / 1000.0;
                 Object result = handler.handle(req.getPath(), decodedData,
-                        req.getRequestId(), remoteId, requestedAt);
+                        req.getRequestId(), req.getLinkId(), remoteId, requestedAt);
                 return MsgPackHelper.pack(result);
             } catch (Exception e) {
                 return null;

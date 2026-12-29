@@ -15,12 +15,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -108,8 +108,8 @@ public class LXMPeer {
     /** Last offer sent to this peer (list of transient IDs). */
     public List<byte[]> lastOffer = new ArrayList<>();
 
-    private final Deque<byte[]> handledMessagesQueue   = new ArrayDeque<>();
-    private final Deque<byte[]> unhandledMessagesQueue = new ArrayDeque<>();
+    private final Deque<byte[]> handledMessagesQueue   = new ConcurrentLinkedDeque<>();
+    private final Deque<byte[]> unhandledMessagesQueue = new ConcurrentLinkedDeque<>();
 
     private int _hmCount = 0, _umCount = 0;
     private boolean _hmCountsSynced = false, _umCountsSynced = false;
@@ -228,6 +228,9 @@ public class LXMPeer {
 
         if (!RNS.hasPath(destinationHash)) {
             RNS.log("Path request was not answered, retrying sync later", RNS.LOG_DEBUG);
+            syncBackoff += SYNC_BACKOFF_STEP;
+            nextSyncAttempt = (System.currentTimeMillis() / 1000.0) + syncBackoff;
+            alive = false;
             return;
         }
 
@@ -319,13 +322,19 @@ public class LXMPeer {
                 offerIds.add(e.id());
             }
 
+            if (offerIds.isEmpty()) {
+                RNS.log("No messages to offer to " + this + " after preparing the offer. Sync complete.", RNS.LOG_DEBUG);
+                return;
+            }
+
             byte[] peeringKeyBytes = (byte[]) peeringKey[0];
             Object offer = new Object[]{peeringKeyBytes, offerIds};
             RNS.log("Offering " + offerIds.size() + " messages to peer "
                     + RNS.prettyhexrep(destinationHash), RNS.LOG_VERBOSE);
             lastOffer = offerIds;
-            link.request(OFFER_REQUEST_PATH, offer, this::offerResponse, this::requestFailed);
+            // Set first, since the response may arrive before request() returns
             state = REQUEST_SENT;
+            link.request(OFFER_REQUEST_PATH, offer, this::offerResponse, this::requestFailed);
         }
     }
 
@@ -354,7 +363,7 @@ public class LXMPeer {
                     return;
                 } else if (code == ERROR_NO_ACCESS) {
                     RNS.log("Remote indicated access denied, breaking peering", RNS.LOG_VERBOSE);
-                    router.unpeer(destinationHash, 0);
+                    router.unpeer(destinationHash);
                     return;
                 } else if (code == ERROR_THROTTLED) {
                     long throttle = LXMRouter.PN_STAMP_THROTTLE;
@@ -410,10 +419,10 @@ public class LXMPeer {
 
                 byte[] data = packTransferBundle(lxmList);
                 RNS.log("Total transfer size for this sync is " + RNS.prettysize(data.length), RNS.LOG_VERBOSE);
-                link.sendResource(data, this::resourceConcluded, null, false);
                 currentlyTransferringMessages = wantedMessageIds;
                 currentSyncTransferStarted    = System.currentTimeMillis() / 1000.0;
                 state = RESOURCE_TRANSFERRING;
+                link.sendResource(data, this::resourceConcluded, null, false);
 
             } else {
                 RNS.log("Peer " + RNS.prettyhexrep(destinationHash)
@@ -429,6 +438,8 @@ public class LXMPeer {
             if (link != null) link.teardown();
             link  = null;
             state = IDLE;
+            currentlyTransferringMessages = null;
+            currentSyncTransferStarted    = null;
         }
     }
 
@@ -449,7 +460,7 @@ public class LXMPeer {
             state = IDLE;
 
             if (currentSyncTransferStarted != null) {
-                double elapsed = (System.currentTimeMillis() / 1000.0) - currentSyncTransferStarted;
+                double elapsed = Math.max((System.currentTimeMillis() / 1000.0) - currentSyncTransferStarted, 1e-6);
                 syncTransferRate = (resource.getTransferSize() * 8) / elapsed;
                 RNS.log("Syncing " + currentlyTransferringMessages.size() + " messages to peer "
                         + RNS.prettyhexrep(destinationHash) + " completed at "

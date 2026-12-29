@@ -20,14 +20,21 @@ import java.util.function.Supplier;
 public final class LinkAsDestinationAdapter implements RNSDestination {
 
     private final Link link;
+    private final RNSLink adapter;
 
     public LinkAsDestinationAdapter(Link link) {
         this.link = link;
+        this.adapter = new LinkAdapter(link);
     }
 
     /** Returns the underlying native Link. */
     public Link getNativeLink() {
         return link;
+    }
+
+    /** Returns a stable adapter instance: the same {@link RNSLink} for every call. */
+    public RNSLink getAdapter() {
+        return adapter;
     }
 
     @Override
@@ -118,6 +125,6 @@ public final class LinkAsDestinationAdapter implements RNSDestination {
 
     @Override
     public RNSLink getUnderlyingLink() {
-        return new LinkAdapter(link);
+        return adapter;
     }
 }

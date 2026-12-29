@@ -2,6 +2,7 @@ package io.lxmf.rns;
 
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Represents a reliable Reticulum link between two endpoints.
@@ -14,6 +15,11 @@ public interface RNSLink {
     int PENDING = 0x00;
     int ACTIVE  = 0x01;
     int CLOSED  = 0x02;
+
+    /** Resource acceptance strategies (mirror RNS.Link.ACCEPT_* and io.reticulum.resource.ResourceStrategy ordinals). */
+    int RESOURCE_ACCEPT_NONE = 0x00;
+    int RESOURCE_ACCEPT_APP  = 0x01;
+    int RESOURCE_ACCEPT_ALL  = 0x02;
 
     /** Current link status. */
     int getStatus();
@@ -70,14 +76,34 @@ public interface RNSLink {
                              boolean autoCompress);
 
     /**
-     * Register a callback for raw packets received on this link.
+     * Set which inbound resource announcements this link accepts.
+     *
+     * @param strategy one of {@link #RESOURCE_ACCEPT_NONE}, {@link #RESOURCE_ACCEPT_ALL},
+     *                 or {@link #RESOURCE_ACCEPT_APP}
      */
-    void setPacketCallback(RNSDestination.PacketCallback callback);
+    default void setResourceStrategy(int strategy) {
+        // Test stubs and wrappers accept nothing by default.
+    }
+
+    /**
+     * Register an accept callback consulted for every inbound resource announcement
+     * when resource strategy is {@link #RESOURCE_ACCEPT_APP}.
+     *
+     * @param callback receives the advertisement; return true to accept, false to reject
+     */
+    default void setResourceCallback(Function<RNSResourceAdvertisement, Boolean> callback) {
+        // Optional: only links created by the stack honor the callback.
+    }
 
     /**
      * Register a callback fired when an inbound resource transfer starts on this link.
      */
     void setResourceStartCallback(ResourceStartCallback callback);
+
+    /**
+     * Register a callback for raw packets received on this link.
+     */
+    void setPacketCallback(RNSDestination.PacketCallback callback);
 
     /**
      * Wrap this link as an {@link RNSDestination} so it can be used as a packet send target.

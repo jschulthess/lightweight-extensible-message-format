@@ -99,6 +99,32 @@ router.setOutboundPropagationNode(propagationNodeHash);
 router.requestMessagesFromPropagationNode(identity, LXMRouter.PR_ALL_MESSAGES);
 ```
 
+### 5. Stop the router
+
+```java
+router.stop(); // idempotent, blocking
+```
+
+`LXMRouter` installs a JVM shutdown hook in its constructor, so state is saved when
+the process exits normally. A host that controls its own lifecycle — an Android
+service, a test harness, a GUI application — should turn that off and stop the
+router explicitly:
+
+```java
+LXMRouter router = new LXMRouter(identity, "/var/lxmf",
+        new LXMRouter.Builder().installShutdownHook(false));
+
+// ... run ...
+
+router.stop();       // ends the job loop and saves transient ids, stamp costs,
+                     // tickets and propagation peers
+reticulum.stop();    // then stop the transport, which detaches the interfaces
+```
+
+`stop()` is blocking: it interrupts the job loop and waits up to 5 s for a running
+job before saving. A stopped router keeps its destinations but no longer processes
+outbound messages.
+
 ## Architecture
 
 ```

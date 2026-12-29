@@ -819,9 +819,15 @@ public class LXMessage {
 
         Consumer<RNSResource> progressCb = res -> progress = 0.10 + res.getProgress() * 0.90;
 
-        // deliveryDestination for resources must be a link — cast via the Link API
-        return RNS.createResource(data, null /* link obtained from deliveryDestination */,
-                                  cb, progressCb, autoCompress);
+        // Delivery destinations for DIRECT/PROPAGATED are link-backed adapters; the
+        // underlying link is required by RNS.Resource (same as Python's __as_resource).
+        RNSLink link = deliveryDestination.getUnderlyingLink();
+        if (link == null)
+            throw new IllegalStateException("Cannot synthesize resource for LXMF message on a delivery destination that was not a link");
+        if (link.getStatus() != RNSLink.ACTIVE)
+            throw new IllegalStateException("Cannot synthesize resource for LXMF message on a link that was not active");
+
+        return RNS.createResource(data, link, cb, progressCb, autoCompress);
     }
 
     private void markDelivered() {

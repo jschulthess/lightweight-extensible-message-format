@@ -87,7 +87,7 @@ class LXStamperTest {
             // P(valid) = 2^-1 = 0.5 per random wb, overwhelmingly likely to fail
             // We generate a fresh random wb for each attempt — we just test the logic works
             // There's a 1-in-2 chance of accidental pass; accept that by using a harder cost.
-            assertFalse(LXStamper.stampValid(zeroStamp, 8, wb),
+            assertFalse(LXStamper.stampValid(zeroStamp, 64, wb),
                     "All-zero stamp should almost never satisfy cost=8 — if this fails repeatedly, investigate");
         }
 
@@ -168,8 +168,8 @@ class LXStamperTest {
         void randomKeyFails() {
             byte[] peeringId = RNS.fullHash("peering-id-2".getBytes());
             byte[] randomKey = RNS.randomBytes(LXStamper.STAMP_SIZE);
-            // cost=8 makes a false positive astronomically unlikely
-            assertFalse(LXStamper.validatePeeringKey(peeringId, randomKey, 8));
+            // A random key passes with a chance of 1 in 2^64
+            assertFalse(LXStamper.validatePeeringKey(peeringId, randomKey, 64));
         }
     }
 }

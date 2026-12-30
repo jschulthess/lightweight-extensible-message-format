@@ -1,5 +1,6 @@
-# Build with the Maven that JitPack provides. The wrapper it generates otherwise can't download Maven.
+# JitPack's build machines have different Maven versions, some too old for this build.
+# The wrapper always uses the version set in .mvn/wrapper/maven-wrapper.properties.
 jdk:
   - openjdk17
 install:
-  - mvn -B clean install -DskipTests
+  - ./mvnw -B clean install -DskipTests

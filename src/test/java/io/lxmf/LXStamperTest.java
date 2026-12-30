@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Tests for {@link LXStamper} — workblock generation, stamp validation, and stamp generation.
  *
- * <p>All tests use WORKBLOCK_EXPAND_ROUNDS_PEERING (25 rounds) to stay fast.
+ * <p>Expanded workblocks use WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY (25 rounds) to stay fast.
  */
 @DisplayName("LXStamper")
 class LXStamperTest {
@@ -24,7 +24,7 @@ class LXStamperTest {
         TestProvider.install();
     }
 
-    private static final int FAST_ROUNDS = LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING; // 25
+    private static final int FAST_ROUNDS = LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY; // 25
 
     // ── stampWorkblock ────────────────────────────────────────────────────────
 
@@ -87,7 +87,7 @@ class LXStamperTest {
             // P(valid) = 2^-1 = 0.5 per random wb, overwhelmingly likely to fail
             // We generate a fresh random wb for each attempt — we just test the logic works
             // There's a 1-in-2 chance of accidental pass; accept that by using a harder cost.
-            assertFalse(LXStamper.stampValid(zeroStamp, 8, wb),
+            assertFalse(LXStamper.stampValid(zeroStamp, 64, wb),
                     "All-zero stamp should almost never satisfy cost=8 — if this fails repeatedly, investigate");
         }
 
@@ -107,7 +107,7 @@ class LXStamperTest {
                 }
             }
             assertNotNull(stamp, "Could not find a valid stamp in 10000 tries (extremely unlikely)");
-            int value = LXStamper.stampValue(wb, stamp);
+            double value = LXStamper.stampValue(wb, stamp);
             assertTrue(value >= 1, "stampValue should be >= 1 for a cost-1-valid stamp");
         }
     }
@@ -168,8 +168,8 @@ class LXStamperTest {
         void randomKeyFails() {
             byte[] peeringId = RNS.fullHash("peering-id-2".getBytes());
             byte[] randomKey = RNS.randomBytes(LXStamper.STAMP_SIZE);
-            // cost=8 makes a false positive astronomically unlikely
-            assertFalse(LXStamper.validatePeeringKey(peeringId, randomKey, 8));
+            // A random key passes with a chance of 1 in 2^64
+            assertFalse(LXStamper.validatePeeringKey(peeringId, randomKey, 64));
         }
     }
 }

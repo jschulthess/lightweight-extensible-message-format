@@ -21,6 +21,18 @@ public final class StubResource implements RNSResource {
         this.callback = callback;
     }
 
+    public boolean cancelled;
+
+    /** An inbound resource, or an outbound one with a callback for its conclusion. */
+    public StubResource(byte[] data, RNSLink link, Consumer<RNSResource> callback) {
+        this(link, data, callback, null, false);
+    }
+
+    @Override
+    public void cancel() {
+        cancelled = true;
+    }
+
     public void conclude(int status) {
         this.status = status;
         if (callback != null) callback.accept(this);

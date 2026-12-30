@@ -10,8 +10,10 @@ import io.lxmf.rns.RNSResource;
 import io.lxmf.rns.RNS;
 
 import java.nio.ByteBuffer;
-import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 /**
@@ -27,7 +29,19 @@ public final class TestProvider implements RNSProvider {
     private static volatile TestProvider instance = null;
 
     /** Identities remembered for recall during unpack. Keyed by 16-byte hash. */
-    private final Map<ByteBuffer, RNSIdentity> identityStore = new HashMap<>();
+    private final Map<ByteBuffer, RNSIdentity> identityStore = new ConcurrentHashMap<>();
+
+    /** Links created through the provider, oldest first. */
+    public final List<StubLink> links = new CopyOnWriteArrayList<>();
+
+    /** Destinations created through the provider, oldest first. */
+    public final List<StubDestination> destinations = new CopyOnWriteArrayList<>();
+
+    /** Announce data returned by {@link #recallAppData(byte[])}. */
+    public final Map<ByteBuffer, byte[]> appData = new ConcurrentHashMap<>();
+
+    /** Whether paths to all destinations are known. */
+    public volatile boolean pathsKnown = false;
 
     /** Optional handler for resource creation; null keeps the default failure. */
     private volatile java.util.function.Consumer<ResourceCall> resourceHandler = null;
@@ -51,6 +65,11 @@ public final class TestProvider implements RNSProvider {
     /** Install a handler that receives every createResource call and returns its resource. */
     public void setResourceHandler(java.util.function.Consumer<ResourceCall> handler) {
         this.resourceHandler = handler;
+    }
+
+    /** Let messages be sent as resources, which are recorded on their {@link StubLink}. */
+    public void recordResources() {
+        setResourceHandler(call -> ((StubLink) call.link).resources.add((StubResource) call.resource));
     }
 
     // ── Public install API ────────────────────────────────────────────────────
@@ -109,25 +128,32 @@ public final class TestProvider implements RNSProvider {
 
     @Override
     public byte[] recallAppData(byte[] destinationHash) {
-        return null;
+        return appData.get(ByteBuffer.wrap(destinationHash));
     }
 
     @Override
     public RNSDestination createDestination(RNSIdentity identity, int direction,
                                             int type, String... aspects) {
-        return new StubDestination(identity, type);
+        StubDestination destination = new StubDestination(identity, type);
+        destinations.add(destination);
+        return destination;
     }
 
     @Override
     public RNSLink createLink(RNSDestination destination,
                               Consumer<RNSLink> establishedCallback,
                               Consumer<RNSLink> closedCallback) {
-        throw new UnsupportedOperationException("createLink not supported in tests");
+        StubLink link = new StubLink();
+        links.add(link);
+        return link;
     }
 
     @Override
     public RNSPacket createPacket(RNSDestination destination, byte[] data) {
-        throw new UnsupportedOperationException("createPacket not supported in tests");
+        StubPacket packet = new StubPacket(destination, data);
+        if (destination.getUnderlyingLink() instanceof StubLink)
+            ((StubLink) destination.getUnderlyingLink()).packets.add(packet);
+        return packet;
     }
 
     @Override
@@ -151,7 +177,7 @@ public final class TestProvider implements RNSProvider {
 
     @Override
     public boolean hasPath(byte[] destinationHash) {
-        return false;
+        return pathsKnown;
     }
 
     @Override

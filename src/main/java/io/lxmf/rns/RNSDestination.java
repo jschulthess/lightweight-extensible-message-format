@@ -71,9 +71,12 @@ public interface RNSDestination {
     // ── Inbound stamp cost ────────────────────────────────────────────────────
 
     /** Required proof-of-work cost for inbound delivery (null = no cost required). */
-    Integer getStampCost();
+    Double getStampCost();
 
-    void setStampCost(Integer cost);
+    void setStampCost(Double cost);
+
+    /** Announce the proof-of-work cost for link requests. Ignored if the network stack has no network stamps. */
+    default void setLinkCost(double cost) {}
 
     // ── Callbacks ─────────────────────────────────────────────────────────────
 

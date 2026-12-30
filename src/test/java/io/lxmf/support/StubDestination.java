@@ -5,7 +5,9 @@ import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSRequestHandler;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -15,9 +17,18 @@ import java.util.function.Supplier;
  */
 public final class StubDestination implements RNSDestination {
 
+    private String displayName;
+    private Double stampCost;
+    public Double linkCost;
+    private RNSLink link;
+
+    /** Callbacks registered by the code under test; invoke them to simulate inbound traffic. */
+    public PacketCallback packetCallback;
+    public Consumer<RNSLink> linkEstablishedCallback;
+    public final Map<String, RNSRequestHandler> requestHandlers = new HashMap<>();
+
     private final RNSIdentity identity;
     private final int type;
-    private RNSLink underlyingLink;
 
     public StubDestination(RNSIdentity identity) {
         this(identity, SINGLE);
@@ -28,14 +39,20 @@ public final class StubDestination implements RNSDestination {
         this.type = type;
     }
 
+    /** A destination that sends over {@code link}. */
+    StubDestination(RNSLink link) {
+        this(null, LINK);
+        this.link = link;
+    }
+
     public StubDestination withUnderlyingLink(RNSLink link) {
-        this.underlyingLink = link;
+        this.link = link;
         return this;
     }
 
     @Override
     public byte[] getHash() {
-        return identity.getHash();
+        return link != null ? link.getLinkId() : identity.getHash();
     }
 
     @Override
@@ -46,6 +63,11 @@ public final class StubDestination implements RNSDestination {
     @Override
     public int getDirection() {
         return IN;
+    }
+
+    @Override
+    public void setLinkCost(double cost) {
+        linkCost = cost;
     }
 
     @Override
@@ -81,38 +103,38 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public String getDisplayName() {
-        return null;
+        return displayName;
     }
 
     @Override
     public void setDisplayName(String name) {
-        // no-op
+        displayName = name;
     }
 
     @Override
-    public Integer getStampCost() {
-        return null;
+    public Double getStampCost() {
+        return stampCost;
     }
 
     @Override
-    public void setStampCost(Integer cost) {
-        // no-op
+    public void setStampCost(Double cost) {
+        stampCost = cost;
     }
 
     @Override
     public void setPacketCallback(PacketCallback callback) {
-        // no-op
+        packetCallback = callback;
     }
 
     @Override
     public void setLinkEstablishedCallback(Consumer<RNSLink> callback) {
-        // no-op
+        linkEstablishedCallback = callback;
     }
 
     @Override
     public void registerRequestHandler(String path, RNSRequestHandler handler,
                                        int allowPolicy, List<byte[]> allowedList) {
-        // no-op
+        requestHandlers.put(path, handler);
     }
 
     @Override
@@ -132,11 +154,11 @@ public final class StubDestination implements RNSDestination {
 
     @Override
     public byte[] getLinkId() {
-        return null;
+        return link != null ? link.getLinkId() : null;
     }
 
     @Override
     public RNSLink getUnderlyingLink() {
-        return underlyingLink;
+        return link;
     }
 }

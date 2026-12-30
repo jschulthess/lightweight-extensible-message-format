@@ -1,6 +1,6 @@
 # Java implementation of LXMF — Lightweight eXtensible Message Format for Reticulum
 
-A feature-complete, wire-compatible Java translation of the Python [LXMF](https://github.com/markqvist/LXMF) library, built on top of the Java [reticulum-network-stack](https://github.com/jschulthess/reticulum-network-stack).
+A feature-complete, wire-compatible Java translation of the Python [LXMF](https://github.com/markqvist/LXMF) library (at version 1.3.2), built on top of the Java [reticulum-network-stack](https://github.com/jschulthess/reticulum-network-stack).
 
 Seamless interoperability with the Python reference implementation is the primary goal: messages packed by this library can be unpacked by Python LXMF and vice versa.
 
@@ -35,7 +35,7 @@ Add via [JitPack](https://jitpack.io):
     <dependency>
         <groupId>com.github.jschulthess</groupId>
         <artifactId>lightweight-extensible-message-format</artifactId>
-        <version>0.9.6</version>
+        <version>1.3.2</version>
     </dependency>
 </dependencies>
 ```

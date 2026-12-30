@@ -21,21 +21,25 @@ import java.util.concurrent.atomic.AtomicReference;
  * Proof-of-work stamp generation and validation for LXMF messages.
  *
  * <p>A "stamp" is a 32-byte value such that
- * {@code SHA-256(workblock || stamp)} has at least {@code stamp_cost} leading zero bits.
- * The workblock is derived from the message ID via iterated HKDF expansion, making stamp
- * generation computationally expensive but validation cheap.
+ * {@code SHA-256(workblock || stamp)} does not exceed the target given by {@code stamp_cost}.
+ * The workblock is the message ID itself. Before LXMF 1.3.2 it was expanded from the message ID
+ * via iterated HKDF; stamps in that legacy format are still accepted, as in the reference.
+ *
+ * <p>Costs and values are fractional, see {@link StampCost}.
  *
  * <p>This class faithfully translates {@code LXStamper.py} from the Python reference
  * implementation, replacing Python's multiprocessing module with Java's thread pool.
  */
 public final class LXStamper {
 
-    /** HKDF expansion rounds for normal delivery stamps. */
-    public static final int WORKBLOCK_EXPAND_ROUNDS         = 3000;
-    /** HKDF expansion rounds for propagation-node stamps (cheaper). */
-    public static final int WORKBLOCK_EXPAND_ROUNDS_PN      = 1000;
-    /** HKDF expansion rounds for peering keys (very cheap). */
-    public static final int WORKBLOCK_EXPAND_ROUNDS_PEERING = 25;
+    /** Expansion rounds for generated stamps. Zero means the workblock is not expanded. */
+    public static final int WORKBLOCK_EXPAND_ROUNDS         = 0;
+    public static final int WORKBLOCK_EXPAND_ROUNDS_PN      = 0;
+    public static final int WORKBLOCK_EXPAND_ROUNDS_PEERING = 0;
+    /** Expansion rounds used before LXMF 1.3.2, only for validating stamps from older nodes. */
+    public static final int WORKBLOCK_EXPAND_ROUNDS_LEGACY         = 3000;
+    public static final int WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY      = 1000;
+    public static final int WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY = 25;
     /** Size of a stamp in bytes (SHA-256 output = 32 bytes). */
     public static final int STAMP_SIZE                      = RNS.HASHLENGTH / 8;
     /** Minimum transient-list size before multiprocessing is used for PN validation. */
@@ -51,6 +55,7 @@ public final class LXStamper {
     /**
      * Expand {@code material} into a large pseudo-random workblock via iterated HKDF.
      * Each round produces 256 bytes; the total workblock is {@code expandRounds * 256} bytes.
+     * With zero rounds the workblock is {@code material} itself.
      *
      * <p>Wire-compatible with Python:
      * <pre>
@@ -60,6 +65,7 @@ public final class LXStamper {
      * </pre>
      */
     public static byte[] stampWorkblock(byte[] material, int expandRounds) {
+        if (expandRounds == 0) return material;
         byte[] workblock = new byte[expandRounds * 256];
         for (int n = 0; n < expandRounds; n++) {
             byte[] salt = RNS.fullHash(RNS.concat(material, msgpackInt(n)));
@@ -69,39 +75,36 @@ public final class LXStamper {
         return workblock;
     }
 
-    /**
-     * Count the number of leading zero bits in {@code SHA-256(workblock || stamp)}.
-     */
-    public static int stampValue(byte[] workblock, byte[] stamp) {
-        byte[] material = RNS.fullHash(RNS.concat(workblock, stamp));
-        BigInteger i = new BigInteger(1, material); // unsigned
-        int bits = 256;
-        int value = 0;
-        BigInteger msb = BigInteger.ONE.shiftLeft(bits - 1);
-        while (!i.testBit(bits - 1)) {
-            i = i.shiftLeft(1);
-            value++;
-        }
-        return value;
+    /** Value of {@code stamp}: the highest cost it satisfies. */
+    public static double stampValue(byte[] workblock, byte[] stamp) {
+        return StampCost.valueOf(RNS.fullHash(RNS.concat(workblock, stamp)));
+    }
+
+    /** Whether {@code stamp} satisfies {@code targetCost}. */
+    public static boolean stampValid(byte[] stamp, double targetCost, byte[] workblock) {
+        return meetsTarget(stamp, StampCost.target(targetCost), workblock);
+    }
+
+    private static boolean meetsTarget(byte[] stamp, BigInteger target, byte[] workblock) {
+        return new BigInteger(1, RNS.fullHash(RNS.concat(workblock, stamp))).compareTo(target) <= 0;
     }
 
     /**
-     * Returns true when {@code SHA-256(workblock || stamp)} satisfies {@code targetCost}
-     * leading zero bits.
+     * Validate a stamp in the current format, falling back to the legacy expanded format.
+     *
+     * @return the stamp value, or null if the stamp is invalid in both formats
      */
-    public static boolean stampValid(byte[] stamp, int targetCost, byte[] workblock) {
-        // target = 1 << (256 - targetCost);  result must be <= target to be valid
-        byte[] result = RNS.fullHash(RNS.concat(workblock, stamp));
-        BigInteger r = new BigInteger(1, result);
-        BigInteger target = BigInteger.ONE.shiftLeft(256 - targetCost);
-        return r.compareTo(target) <= 0;
+    static Double validatedValue(byte[] material, byte[] stamp, double targetCost, int legacyRounds) {
+        if (stampValid(stamp, targetCost, material)) return stampValue(material, stamp);
+        byte[] legacy = stampWorkblock(material, legacyRounds);
+        return stampValid(stamp, targetCost, legacy) ? stampValue(legacy, stamp) : null;
     }
 
     // ── Peering key validation ─────────────────────────────────────────────────
 
-    public static boolean validatePeeringKey(byte[] peeringId, byte[] peeringKey, int targetCost) {
-        byte[] workblock = stampWorkblock(peeringId, WORKBLOCK_EXPAND_ROUNDS_PEERING);
-        return stampValid(peeringKey, targetCost, workblock);
+    public static boolean validatePeeringKey(byte[] peeringId, byte[] peeringKey, double targetCost) {
+        return validatedValue(peeringId, peeringKey, targetCost,
+                WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY) != null;
     }
 
     // ── Propagation-node stamp validation ─────────────────────────────────────
@@ -110,10 +113,10 @@ public final class LXStamper {
     public static final class ValidatedPnStamp {
         public final byte[] transientId;
         public final byte[] lxmData;
-        public final int    value;
+        public final double value;
         public final byte[] stamp;
 
-        ValidatedPnStamp(byte[] transientId, byte[] lxmData, int value, byte[] stamp) {
+        ValidatedPnStamp(byte[] transientId, byte[] lxmData, double value, byte[] stamp) {
             this.transientId = transientId;
             this.lxmData     = lxmData;
             this.value       = value;
@@ -126,17 +129,16 @@ public final class LXStamper {
      * The last {@link #STAMP_SIZE} bytes are treated as the stamp; the rest as lxm_data.
      * Returns null if invalid.
      */
-    public static ValidatedPnStamp validatePnStamp(byte[] transientData, int targetCost) {
+    public static ValidatedPnStamp validatePnStamp(byte[] transientData, double targetCost) {
         int lxmfOverhead = LXMessage.LXMF_OVERHEAD;
         if (transientData.length <= lxmfOverhead + STAMP_SIZE) return null;
 
         byte[] lxmData    = Arrays.copyOf(transientData, transientData.length - STAMP_SIZE);
         byte[] stamp       = Arrays.copyOfRange(transientData, transientData.length - STAMP_SIZE, transientData.length);
         byte[] transientId = RNS.fullHash(lxmData);
-        byte[] workblock   = stampWorkblock(transientId, WORKBLOCK_EXPAND_ROUNDS_PN);
 
-        if (!stampValid(stamp, targetCost, workblock)) return null;
-        int value = stampValue(workblock, stamp);
+        Double value = validatedValue(transientId, stamp, targetCost, WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY);
+        if (value == null) return null;
         return new ValidatedPnStamp(transientId, lxmData, value, stamp);
     }
 
@@ -144,14 +146,14 @@ public final class LXStamper {
      * Batch-validate a list of raw transient payloads.
      * Uses a thread pool when the list is large enough.
      */
-    public static List<ValidatedPnStamp> validatePnStamps(List<byte[]> transientList, int targetCost) {
+    public static List<ValidatedPnStamp> validatePnStamps(List<byte[]> transientList, double targetCost) {
         if (transientList.size() <= PN_VALIDATION_POOL_MIN_SIZE) {
             return validatePnStampsSimple(transientList, targetCost);
         }
         return validatePnStampsThreaded(transientList, targetCost);
     }
 
-    private static List<ValidatedPnStamp> validatePnStampsSimple(List<byte[]> list, int targetCost) {
+    private static List<ValidatedPnStamp> validatePnStampsSimple(List<byte[]> list, double targetCost) {
         List<ValidatedPnStamp> results = new ArrayList<>();
         for (byte[] data : list) {
             ValidatedPnStamp v = validatePnStamp(data, targetCost);
@@ -160,7 +162,7 @@ public final class LXStamper {
         return results;
     }
 
-    private static List<ValidatedPnStamp> validatePnStampsThreaded(List<byte[]> list, int targetCost) {
+    private static List<ValidatedPnStamp> validatePnStampsThreaded(List<byte[]> list, double targetCost) {
         int cores   = Runtime.getRuntime().availableProcessors();
         int threads = Math.min(cores, (int) Math.ceil((double) list.size() / PN_VALIDATION_POOL_MIN_SIZE));
         RNS.log("Validating " + list.size() + " stamps using " + threads + " threads...", RNS.LOG_VERBOSE);
@@ -189,9 +191,9 @@ public final class LXStamper {
     /** Result of stamp generation: the 32-byte stamp and its numeric value. */
     public static final class GeneratedStamp {
         public final byte[] stamp;
-        public final int    value;
+        public final double value;
 
-        GeneratedStamp(byte[] stamp, int value) {
+        GeneratedStamp(byte[] stamp, double value) {
             this.stamp = stamp;
             this.value = value;
         }
@@ -204,11 +206,14 @@ public final class LXStamper {
      * that satisfies the cost requirement.  Can be cancelled with {@link #cancelWork(byte[])}.
      *
      * @param messageId     the message ID (or transient ID for PN stamps)
-     * @param stampCost     required number of leading zero bits
+     * @param stampCost     required stamp cost, between 0 and {@link StampCost#CAP}
      * @param expandRounds  workblock expansion rounds
      * @return the found stamp and its value, or null if cancelled
      */
-    public static GeneratedStamp generateStamp(byte[] messageId, int stampCost, int expandRounds) {
+    public static GeneratedStamp generateStamp(byte[] messageId, double stampCost, int expandRounds) {
+        if (!(stampCost >= 0 && stampCost <= StampCost.CAP))
+            throw new IllegalArgumentException("Invalid stamp cost " + stampCost + ", cannot generate");
+
         RNS.log("Generating stamp with cost " + stampCost + " for " + RNS.prettyhexrep(messageId) + "...",
                 RNS.LOG_DEBUG);
 
@@ -230,7 +235,7 @@ public final class LXStamper {
     }
 
     /** Overload using default expansion rounds for normal delivery stamps. */
-    public static GeneratedStamp generateStamp(byte[] messageId, int stampCost) {
+    public static GeneratedStamp generateStamp(byte[] messageId, double stampCost) {
         return generateStamp(messageId, stampCost, WORKBLOCK_EXPAND_ROUNDS);
     }
 
@@ -240,7 +245,8 @@ public final class LXStamper {
         if (cancelled != null) cancelled.set(true);
     }
 
-    private static GeneratedStamp findStamp(int stampCost, byte[] workblock, AtomicBoolean cancelled) {
+    private static GeneratedStamp findStamp(double stampCost, byte[] workblock, AtomicBoolean cancelled) {
+        BigInteger target = StampCost.target(stampCost);
         int cores = Runtime.getRuntime().availableProcessors();
         AtomicReference<byte[]> found   = new AtomicReference<>(null);
         AtomicLong totalRounds          = new AtomicLong(0);
@@ -251,12 +257,10 @@ public final class LXStamper {
 
         for (int w = 0; w < cores; w++) {
             futures.add(pool.submit(() -> {
-                byte[] pstamp = new byte[STAMP_SIZE];
                 while (!cancelled.get() && !workerDone.get()) {
-                    RNS.randomBytes(STAMP_SIZE);
-                    pstamp = RNS.randomBytes(STAMP_SIZE);
+                    byte[] pstamp = RNS.randomBytes(STAMP_SIZE);
                     totalRounds.incrementAndGet();
-                    if (stampValid(pstamp, stampCost, workblock)) {
+                    if (meetsTarget(pstamp, target, workblock)) {
                         if (found.compareAndSet(null, pstamp)) {
                             workerDone.set(true);
                         }
@@ -274,7 +278,7 @@ public final class LXStamper {
 
         byte[] stamp = found.get();
         if (stamp == null) return null;
-        int value = stampValue(workblock, stamp);
+        double value = stampValue(workblock, stamp);
         return new GeneratedStamp(stamp, value);
     }
 

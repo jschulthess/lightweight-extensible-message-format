@@ -1,6 +1,5 @@
 package io.lxmf.rns.impl;
 
-import org.msgpack.core.MessageBufferPacker;
 import org.msgpack.core.MessageFormat;
 import org.msgpack.core.MessagePack;
 import org.msgpack.core.MessageUnpacker;
@@ -11,69 +10,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * Bridges the LXMF Object-typed request/response API to the native Reticulum byte[]-typed API.
- *
- * <p>The native Link.request(path, byte[] data, ...) / responseGenerator: Function&lt;Request, byte[]&gt;
- * work with raw bytes.  LXMF's RNSLink.request(path, Object data, ...) and RNSRequestHandler
- * work with msgpack-serialisable Java objects.  This class encodes and decodes the boundary.
- */
+/** Decodes the packed responses of the native Reticulum API to plain Java values. */
 final class MsgPackHelper {
 
     private MsgPackHelper() {}
-
-    /** Msgpack-encode an arbitrary Java object to bytes. */
-    static byte[] pack(Object obj) throws IOException {
-        try (MessageBufferPacker packer = MessagePack.newDefaultBufferPacker()) {
-            packValue(packer, obj);
-            return packer.toByteArray();
-        }
-    }
 
     /** Msgpack-decode bytes to a Java object (null/Boolean/Integer/Long/Double/byte[]/List/Map). */
     static Object unpack(byte[] bytes) throws IOException {
         if (bytes == null || bytes.length == 0) return null;
         try (MessageUnpacker unpacker = MessagePack.newDefaultUnpacker(bytes)) {
             return unpackValue(unpacker);
-        }
-    }
-
-    private static void packValue(MessageBufferPacker p, Object obj) throws IOException {
-        if (obj == null) {
-            p.packNil();
-        } else if (obj instanceof Boolean) {
-            p.packBoolean((Boolean) obj);
-        } else if (obj instanceof Integer) {
-            p.packInt((Integer) obj);
-        } else if (obj instanceof Long) {
-            p.packLong((Long) obj);
-        } else if (obj instanceof Double) {
-            p.packDouble((Double) obj);
-        } else if (obj instanceof Float) {
-            p.packFloat((Float) obj);
-        } else if (obj instanceof byte[]) {
-            byte[] b = (byte[]) obj;
-            p.packBinaryHeader(b.length);
-            p.writePayload(b);
-        } else if (obj instanceof String) {
-            p.packString((String) obj);
-        } else if (obj instanceof Object[]) {
-            Object[] arr = (Object[]) obj;
-            p.packArrayHeader(arr.length);
-            for (Object o : arr) packValue(p, o);
-        } else if (obj instanceof List) {
-            List<?> list = (List<?>) obj;
-            p.packArrayHeader(list.size());
-            for (Object o : list) packValue(p, o);
-        } else if (obj instanceof Map) {
-            Map<?, ?> map = (Map<?, ?>) obj;
-            p.packMapHeader(map.size());
-            for (Map.Entry<?, ?> e : map.entrySet()) {
-                packValue(p, e.getKey());
-                packValue(p, e.getValue());
-            }
-        } else {
-            throw new IllegalArgumentException("Cannot msgpack-encode " + obj.getClass().getName());
         }
     }
 

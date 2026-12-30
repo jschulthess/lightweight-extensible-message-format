@@ -56,6 +56,11 @@ public final class ResourceAdapter implements RNSResource {
     }
 
     @Override
+    public void cancel() {
+        resource.cancel();
+    }
+
+    @Override
     public void setConcludedCallback(Consumer<RNSResource> callback) {
         resource.setCallback(r -> callback.accept(new ResourceAdapter(r)));
     }

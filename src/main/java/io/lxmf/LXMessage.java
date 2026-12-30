@@ -75,8 +75,8 @@ public class LXMessage {
     public static final int LXMF_OVERHEAD      = 2 * DESTINATION_LENGTH + SIGNATURE_LENGTH
                                                   + TIMESTAMP_SIZE + STRUCT_OVERHEAD;
 
-    /** Default RNS Packet.ENCRYPTED_MDU = 383; we add 8 for the LXMF timestamp. */
-    public static final int ENCRYPTED_PACKET_MDU         = RNSPacket.ENCRYPTED_MDU + TIMESTAMP_SIZE;
+    /** Default RNS Packet.ENCRYPTED_MDU = 383, the most that fits in one encrypted packet. */
+    public static final int ENCRYPTED_PACKET_MDU         = RNSPacket.ENCRYPTED_MDU;
     public static final int ENCRYPTED_PACKET_MAX_CONTENT = ENCRYPTED_PACKET_MDU - LXMF_OVERHEAD + DESTINATION_LENGTH;
 
     /** Default RNS Link.MDU = 431. */
@@ -92,10 +92,10 @@ public class LXMessage {
     public static final long TICKET_GRACE    =  5L * 24 * 60 * 60;
     public static final long TICKET_RENEW    = 14L * 24 * 60 * 60;
     public static final long TICKET_INTERVAL =  1L * 24 * 60 * 60;
-    public static final int  COST_TICKET     = 0x100;
+    public static final double COST_TICKET   = 0x100;
 
     // ── Encryption descriptions ────────────────────────────────────────────────
-    public static final String ENCRYPTION_DESCRIPTION_AES         = "AES-128";
+    public static final String ENCRYPTION_DESCRIPTION_AES         = "AES-256";
     public static final String ENCRYPTION_DESCRIPTION_EC          = "Curve25519";
     public static final String ENCRYPTION_DESCRIPTION_UNENCRYPTED = "Unencrypted";
 
@@ -120,6 +120,8 @@ public class LXMessage {
     public byte[]  hash;
     public byte[]  messageId;
     public byte[]  transientId;
+    /** Current transfer, if the message is sent as a resource. */
+    private volatile RNSResource resource;
     public byte[]  packed;
     public int     packedSize;
     public byte[]  propagationPacked;
@@ -136,14 +138,14 @@ public class LXMessage {
     public Float   q;
 
     public byte[]  stamp;
-    public Integer stampCost;
-    public Integer stampValue;
+    public Double  stampCost;
+    public Double  stampValue;
     public boolean stampValid             = false;
     public boolean stampChecked           = false;
     public byte[]  propagationStamp;
-    public Integer propagationStampValue;
+    public Double  propagationStampValue;
     public boolean propagationStampValid  = false;
-    public Integer propagationTargetCost;
+    public Double  propagationTargetCost;
     public boolean deferStamp             = true;
     public boolean deferPropagationStamp  = true;
     public byte[]  outboundTicket;
@@ -158,8 +160,6 @@ public class LXMessage {
     public double  nextDeliveryAttempt    = 0;
     public boolean transportEncrypted     = false;
     public String  transportEncryption;
-
-    public boolean deferredStampGenerating = false;
 
     private RNSDestination deliveryDestination;
     private Consumer<LXMessage> deliveryCallback;
@@ -177,7 +177,7 @@ public class LXMessage {
                      Map<Integer, Object> fields,
                      int desiredMethod,
                      byte[] destinationHash, byte[] sourceHash,
-                     Integer stampCost, boolean includeTicket) {
+                     Number stampCost, boolean includeTicket) {
 
         if (destination != null) {
             this.destination     = destination;
@@ -199,7 +199,7 @@ public class LXMessage {
         setContentFromString(content != null ? content : "");
         setFields(fields);
 
-        this.stampCost      = stampCost;
+        this.stampCost      = stampCost != null ? stampCost.doubleValue() : null;
         this.includeTicket  = includeTicket;
         this.desiredMethod  = desiredMethod;
     }
@@ -263,7 +263,7 @@ public class LXMessage {
      * Validate this message's stamp against {@code targetCost}.
      * If {@code tickets} is non-null, also accepts a valid ticket as proof.
      */
-    public boolean validateStamp(int targetCost, Iterable<byte[]> tickets) {
+    public boolean validateStamp(double targetCost, Iterable<byte[]> tickets) {
         if (tickets != null) {
             for (byte[] ticket : tickets) {
                 try {
@@ -281,10 +281,11 @@ public class LXMessage {
 
         if (stamp == null) return false;
 
-        byte[] workblock = LXStamper.stampWorkblock(messageId, LXStamper.WORKBLOCK_EXPAND_ROUNDS);
-        if (LXStamper.stampValid(stamp, targetCost, workblock)) {
+        Double value = LXStamper.validatedValue(messageId, stamp, targetCost,
+                LXStamper.WORKBLOCK_EXPAND_ROUNDS_LEGACY);
+        if (value != null) {
             RNS.log("Stamp on " + this + " validated", RNS.LOG_DEBUG);
-            this.stampValue = LXStamper.stampValue(workblock, stamp);
+            this.stampValue = value;
             return true;
         }
         return false;
@@ -321,7 +322,7 @@ public class LXMessage {
     /**
      * Return the propagation stamp for this message.
      */
-    public byte[] getPropagationStamp(int targetCost) {
+    public byte[] getPropagationStamp(double targetCost) {
         if (propagationStamp != null) return propagationStamp;
 
         this.propagationTargetCost = targetCost;
@@ -490,7 +491,8 @@ public class LXMessage {
                     receipt.setTimeoutCallback(r -> linkPacketTimedOut(r));
                     this.progress = 0.50;
                 } else {
-                    if (deliveryDestination != null) deliveryDestination.identify(null);
+                    closeDeliveryLink(deliveryDestination);
+                    this.state = OUTBOUND;
                 }
             } else {
                 asResource();
@@ -507,7 +509,8 @@ public class LXMessage {
                     receipt.setTimeoutCallback(r -> linkPacketTimedOut(r));
                     this.progress = 0.50;
                 } else {
-                    deliveryDestination.identify(null);
+                    closeDeliveryLink(deliveryDestination);
+                    this.state = OUTBOUND;
                 }
             } else {
                 asResource();
@@ -600,8 +603,8 @@ public class LXMessage {
     public String writeToDirectory(String directoryPath) {
         if (!isPacked()) pack();
         String filePath = directoryPath + "/" + RNS.hexrep(hash, false);
-        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(filePath)) {
-            fos.write(packedContainer());
+        try {
+            AtomicFile.write(java.nio.file.Paths.get(filePath), packedContainer(), true);
             return filePath;
         } catch (Exception e) {
             RNS.log("Error while writing LXMF message to file \"" + filePath + "\": " + e.getMessage(),
@@ -670,6 +673,7 @@ public class LXMessage {
         msg.signature   = sig;
         msg.stamp       = stamp;
         msg.incoming    = true;
+        msg.method      = dm;
         msg.timestamp   = timestamp;
         msg.packed      = lxmfBytes;
         msg.packedSize  = lxmfBytes.length;
@@ -809,28 +813,41 @@ public class LXMessage {
         if (deliveryDestination == null)
             throw new IllegalStateException("Cannot synthesize resource before delivery destination is known");
 
-        byte[] data = (method == DIRECT) ? packed : propagationPacked;
-        Consumer<RNSResource> cb = (method == DIRECT)
-                ? res -> { if (res.getStatus() == RNSResource.COMPLETE) markDelivered();
-                           else if (res.getStatus() == RNSResource.REJECTED) state = REJECTED;
-                           else { if (state != CANCELLED) state = OUTBOUND; } }
-                : res -> { if (res.getStatus() == RNSResource.COMPLETE) markPropagated();
-                           else { if (state != CANCELLED) state = OUTBOUND; } };
-
-        Consumer<RNSResource> progressCb = res -> progress = 0.10 + res.getProgress() * 0.90;
-
-        // Delivery destinations for DIRECT/PROPAGATED are link-backed adapters; the
-        // underlying link is required by RNS.Resource (same as Python's __as_resource).
         RNSLink link = deliveryDestination.getUnderlyingLink();
         if (link == null)
             throw new IllegalStateException("Cannot synthesize resource for LXMF message on a delivery destination that was not a link");
         if (link.getStatus() != RNSLink.ACTIVE)
             throw new IllegalStateException("Cannot synthesize resource for LXMF message on a link that was not active");
 
-        return RNS.createResource(data, link, cb, progressCb, autoCompress);
+        byte[] data = (method == DIRECT) ? packed : propagationPacked;
+        Consumer<RNSResource> cb = res -> {
+            if (res.getStatus() == RNSResource.COMPLETE) {
+                if (method == DIRECT) markDelivered(); else markPropagated();
+            } else if (method == DIRECT && res.getStatus() == RNSResource.REJECTED) {
+                state = REJECTED;
+            } else if (!isAborted()) {
+                link.teardown();
+                state = OUTBOUND;
+            }
+        };
+
+        Consumer<RNSResource> progressCb = res -> progress = 0.10 + res.getProgress() * 0.90;
+
+        resource = RNS.createResource(data, link, cb, progressCb, autoCompress);
+        return resource;
+    }
+
+    /** Whether the message must not be sent again. */
+    private boolean isAborted() { return state == CANCELLED || state == REJECTED; }
+
+    /** Stop the transfer of a message that was cancelled or rejected. */
+    void cancelTransfer() {
+        RNSResource transfer = resource;
+        if (transfer != null) transfer.cancel();
     }
 
     private void markDelivered() {
+        if (state == DELIVERED) return;
         RNS.log("Received delivery notification for " + this, RNS.LOG_DEBUG);
         this.state    = DELIVERED;
         this.progress = 1.0;
@@ -838,6 +855,7 @@ public class LXMessage {
     }
 
     private void markPropagated() {
+        if (state == SENT) return;
         RNS.log("Received propagation success notification for " + this, RNS.LOG_DEBUG);
         this.state    = SENT;
         this.progress = 1.0;
@@ -851,11 +869,15 @@ public class LXMessage {
     }
 
     private void linkPacketTimedOut(RNSPacketReceipt receipt) {
-        if (state != CANCELLED) {
-            if (receipt != null && receipt.getDestination() != null)
-                receipt.getDestination().identify(null);
+        if (!isAborted()) {
+            if (receipt != null) closeDeliveryLink(receipt.getDestination());
             this.state = OUTBOUND;
         }
+    }
+
+    private static void closeDeliveryLink(RNSDestination linkDestination) {
+        RNSLink link = linkDestination != null ? linkDestination.getUnderlyingLink() : null;
+        if (link != null) link.teardown();
     }
 
     private void fireDeliveryCallback() {

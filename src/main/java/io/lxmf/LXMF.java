@@ -1,11 +1,12 @@
 package io.lxmf;
 
 import io.lxmf.rns.RNS;
-import org.msgpack.core.MessageBufferPacker;
 import org.msgpack.core.MessagePack;
 import org.msgpack.core.MessageUnpacker;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * LXMF constants and wire-level helper functions.
@@ -16,8 +17,10 @@ import java.util.List;
  */
 public final class LXMF {
 
-    public static final String VERSION  = "0.9.6";
+    public static final String VERSION  = "1.3.2";
     public static final String APP_NAME = "lxmf";
+    /** Implementation name included in propagation-node announces. */
+    public static final String IMPL_NAME = "lxmf-java";
 
     private LXMF() {}
 
@@ -38,6 +41,17 @@ public final class LXMF {
     public static final int FIELD_EVENT            = 0x0D;
     public static final int FIELD_RNR_REFS         = 0x0E;
     public static final int FIELD_RENDERER         = 0x0F;
+
+    /** Bytes: full hash of the message being replied to. */
+    public static final int FIELD_REPLY_TO         = 0x30;
+    /** Bytes: quoted content, UTF-8 encoded. */
+    public static final int FIELD_REPLY_QUOTE      = 0x31;
+    /** Map keyed by {@link #REACTION_TO} and {@link #REACTION_CONTENT}. */
+    public static final int FIELD_REACTION         = 0x40;
+    /** Map keyed by {@link #COMMENT_FOR}. */
+    public static final int FIELD_COMMENT          = 0x41;
+    /** Map keyed by {@link #CONTINUATION_OF}. */
+    public static final int FIELD_CONTINUATION     = 0x42;
 
     public static final int FIELD_CUSTOM_TYPE      = 0xFB;
     public static final int FIELD_CUSTOM_DATA      = 0xFC;
@@ -77,6 +91,17 @@ public final class LXMF {
     public static final int RENDERER_MARKDOWN = 0x02;
     public static final int RENDERER_BBCODE   = 0x03;
 
+    // ── Map keys for FIELD_REACTION, FIELD_COMMENT and FIELD_CONTINUATION ─────
+
+    /** Bytes: full hash of the message being reacted to. */
+    public static final int REACTION_TO       = 0x00;
+    /** Bytes: reaction content, UTF-8 encoded. */
+    public static final int REACTION_CONTENT  = 0x01;
+    /** Bytes: full hash of the message being commented on. */
+    public static final int COMMENT_FOR       = 0x00;
+    /** Bytes: full hash of the message being continued. */
+    public static final int CONTINUATION_OF   = 0x00;
+
     // ── Propagation-node metadata field keys ──────────────────────────────────
 
     public static final int PN_META_VERSION       = 0x00;
@@ -85,6 +110,7 @@ public final class LXMF {
     public static final int PN_META_SYNC_THROTTLE = 0x03;
     public static final int PN_META_AUTH_BAND     = 0x04;
     public static final int PN_META_UTIL_PRESSURE = 0x05;
+    public static final int PN_META_IMPL_NAME     = 0xFE;
     public static final int PN_META_CUSTOM        = 0xFF;
 
     // ── Supported-functionality codes ─────────────────────────────────────────
@@ -111,7 +137,7 @@ public final class LXMF {
                         return null;
                     }
                     byte[] dn = up.readPayload(up.unpackBinaryHeader());
-                    return new String(dn, java.nio.charset.StandardCharsets.UTF_8);
+                    return new String(dn, java.nio.charset.StandardCharsets.UTF_8).replace("\0", "").trim();
                 }
             } else {
                 return new String(appData, java.nio.charset.StandardCharsets.UTF_8);
@@ -124,8 +150,11 @@ public final class LXMF {
     /**
      * Extract the stamp cost from LXMF delivery announce app_data.
      * Returns null if not present or on parse error.
+     *
+     * <p>Element 1 is the cost rounded up to an integer. Nodes that support fractional costs add
+     * the exact cost as element 3, which takes precedence.
      */
-    public static Integer stampCostFromAppData(byte[] appData) {
+    public static Double stampCostFromAppData(byte[] appData) {
         if (appData == null || appData.length == 0) return null;
         try {
             int first = appData[0] & 0xFF;
@@ -135,8 +164,13 @@ public final class LXMF {
                     if (size < 2) return null;
                     // skip element 0 (display name)
                     up.skipValue();
-                    if (up.getNextFormat() == org.msgpack.core.MessageFormat.NIL) return null;
-                    return up.unpackInt();
+                    Object cost = LXMessage.unpackAnyValue(up);
+                    if (size > 3) {
+                        up.skipValue(); // supported functionality
+                        Object exact = LXMessage.unpackAnyValue(up);
+                        if (exact instanceof Number) cost = exact;
+                    }
+                    return cost instanceof Number ? ((Number) cost).doubleValue() : null;
                 }
             }
         } catch (Exception ignored) {}
@@ -177,79 +211,88 @@ public final class LXMF {
      * Extract the human-readable name from a propagation-node announce payload.
      */
     public static String pnNameFromAppData(byte[] appData) {
-        if (appData == null || !pnAnnounceDataIsValid(appData)) return null;
-        try (MessageUnpacker up = MessagePack.newDefaultUnpacker(appData)) {
-            int size = up.unpackArrayHeader();
-            // skip 0..5
-            for (int i = 0; i < 6; i++) up.skipValue();
-            // element 6: metadata map
-            int mapSize = up.unpackMapHeader();
-            for (int i = 0; i < mapSize; i++) {
-                int key = up.unpackInt();
-                if (key == PN_META_NAME) {
-                    byte[] nameBytes = up.readPayload(up.unpackBinaryHeader());
-                    return new String(nameBytes, java.nio.charset.StandardCharsets.UTF_8);
-                } else {
-                    up.skipValue();
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
+        PnAnnounce announce = parsePnAnnounce(appData);
+        Object name = announce != null ? announce.metadata.get(PN_META_NAME) : null;
+        return name instanceof byte[]
+                ? new String((byte[]) name, java.nio.charset.StandardCharsets.UTF_8) : null;
     }
 
     /**
      * Extract the stamp cost from a propagation-node announce payload.
      */
-    public static Integer pnStampCostFromAppData(byte[] appData) {
-        if (appData == null || !pnAnnounceDataIsValid(appData)) return null;
-        try (MessageUnpacker up = MessagePack.newDefaultUnpacker(appData)) {
-            up.unpackArrayHeader();
-            up.skipValue(); // 0: legacy flag
-            up.skipValue(); // 1: timebase
-            up.skipValue(); // 2: propagation enabled
-            up.skipValue(); // 3: transfer limit
-            up.skipValue(); // 4: sync limit
-            // 5: [stamp_cost, flexibility, peering_cost]
-            up.unpackArrayHeader();
-            return up.unpackInt();
-        } catch (Exception e) {
-            return null;
+    public static Double pnStampCostFromAppData(byte[] appData) {
+        PnAnnounce announce = parsePnAnnounce(appData);
+        return announce != null ? announce.stampCost : null;
+    }
+
+    /** Whether {@code data} is a well-formed propagation-node announce payload. */
+    public static boolean pnAnnounceDataIsValid(byte[] data) {
+        return parsePnAnnounce(data) != null;
+    }
+
+    /** Decoded propagation-node announce payload. */
+    public static final class PnAnnounce {
+        public final long    timebase;
+        public final boolean propagationEnabled;
+        /** Transfer and sync limits in kilobytes. */
+        public final int     transferLimit, syncLimit;
+        public final double  stampCost, stampCostFlexibility, peeringCost;
+        public final Map<Integer, Object> metadata;
+
+        private PnAnnounce(List<?> data) {
+            timebase           = (long) number(data.get(1), "timebase");
+            propagationEnabled = (Boolean) data.get(2);
+            transferLimit      = (int) number(data.get(3), "propagation transfer limit");
+            syncLimit          = (int) number(data.get(4), "propagation sync limit");
+
+            // Element 5 holds the costs rounded up to integers. Nodes that support fractional
+            // costs add the exact ones as element 7, which take precedence.
+            double[] costs = costs(data.get(5));
+            if (data.size() > 7) costs = costs(data.get(7));
+            stampCost            = costs[0];
+            stampCostFlexibility = costs[1];
+            peeringCost          = costs[2];
+
+            metadata = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) data.get(6)).entrySet()) {
+                if (e.getKey() instanceof Number) metadata.put(((Number) e.getKey()).intValue(), e.getValue());
+            }
+            if (!metadata.containsKey(PN_META_IMPL_NAME))
+                throw new IllegalArgumentException("No implementation name in metadata");
+            if (!metadata.containsKey(PN_META_VERSION))
+                throw new IllegalArgumentException("No version in metadata");
+        }
+
+        private static double[] costs(Object value) {
+            List<?> costs = (List<?>) value;
+            return new double[]{
+                number(costs.get(0), "target stamp cost"),
+                number(costs.get(1), "stamp cost flexibility"),
+                number(costs.get(2), "peering cost")};
+        }
+
+        private static double number(Object value, String what) {
+            if (value instanceof Number) return ((Number) value).doubleValue();
+            throw new IllegalArgumentException("Could not decode " + what);
         }
     }
 
     /**
-     * Validate propagation-node announce payload structure.
+     * Decode a propagation-node announce payload, applying the same checks as
+     * {@code pn_announce_data_is_valid()} in the Python reference.
      *
-     * <p>Returns true only when the payload is a msgpack list of at least 7 elements with the
-     * expected types — mirroring {@code pn_announce_data_is_valid()} in the Python reference.
+     * @return the decoded payload, or null if it is invalid
      */
-    public static boolean pnAnnounceDataIsValid(byte[] data) {
-        if (data == null) return false;
+    public static PnAnnounce parsePnAnnounce(byte[] data) {
+        if (data == null) return null;
         try (MessageUnpacker up = MessagePack.newDefaultUnpacker(data)) {
-            int size = up.unpackArrayHeader();
-            if (size < 7) return false;
-
-            up.skipValue();      // 0: legacy flag (bool)
-            up.unpackLong();     // 1: timebase — must be an integer
-            up.skipValue();      // 2: propagation enabled (bool)
-            up.unpackLong();     // 3: transfer limit
-            up.unpackLong();     // 4: sync limit
-
-            // 5: [stamp_cost, flexibility, peering_cost]
-            int arrSize = up.unpackArrayHeader();
-            if (arrSize < 3) return false;
-            up.unpackLong();     // stamp_cost
-            up.unpackLong();     // flexibility
-            up.unpackLong();     // peering_cost
-
-            // 6: metadata map
-            up.unpackMapHeader();
-
-            return true;
+            List<?> list = (List<?>) LXMessage.unpackAnyValue(up);
+            if (list.size() < 7) throw new IllegalArgumentException("Insufficient peer data");
+            return new PnAnnounce(list);
         } catch (Exception e) {
             RNS.log("Could not validate propagation node announce data: " + e.getMessage(),
                     RNS.LOG_DEBUG);
-            return false;
+            return null;
         }
     }
 }

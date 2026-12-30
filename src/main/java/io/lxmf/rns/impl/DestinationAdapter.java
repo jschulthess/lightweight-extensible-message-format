@@ -1,13 +1,14 @@
 package io.lxmf.rns.impl;
 
-import io.lxmf.rns.RNSAnnounceHandler;
+import io.lxmf.rns.RNS;
 import io.lxmf.rns.RNSDestination;
 import io.lxmf.rns.RNSIdentity;
 import io.lxmf.rns.RNSLink;
 import io.lxmf.rns.RNSRequestHandler;
 import io.reticulum.destination.Destination;
-import io.reticulum.destination.Request;
 import io.reticulum.destination.RequestPolicy;
+import io.reticulum.destination.Response;
+import io.reticulum.destination.ResponseGenerator;
 import io.reticulum.identity.Identity;
 
 import java.nio.file.Path;
@@ -24,7 +25,7 @@ import java.util.function.Supplier;
  *   <li>{@code setDefaultAppData(Supplier)} stores the supplier; fresh bytes are injected on each
  *       {@code announce()} call and also pushed to the native destination for path-response announces</li>
  *   <li>{@code getStampCost()} / {@code setStampCost()} are tracked locally (not in native)</li>
- *   <li>Request handlers wrap the msgpack encode/decode boundary via {@link MsgPackHelper}</li>
+ *   <li>Request handlers exchange plain values, which the native library packs</li>
  * </ul>
  */
 public final class DestinationAdapter implements RNSDestination {
@@ -32,7 +33,7 @@ public final class DestinationAdapter implements RNSDestination {
     private final Destination destination;
     private Supplier<byte[]> appDataSupplier;
     private String displayName;
-    private Integer stampCost;
+    private Double stampCost;
 
     public DestinationAdapter(Destination destination) {
         this.destination = destination;
@@ -115,13 +116,18 @@ public final class DestinationAdapter implements RNSDestination {
     }
 
     @Override
-    public Integer getStampCost() {
+    public Double getStampCost() {
         return stampCost;
     }
 
     @Override
-    public void setStampCost(Integer cost) {
+    public void setStampCost(Double cost) {
         this.stampCost = cost;
+    }
+
+    @Override
+    public void setLinkCost(double cost) {
+        destination.setLinkCost(cost);
     }
 
     @Override
@@ -141,19 +147,20 @@ public final class DestinationAdapter implements RNSDestination {
         RequestPolicy policy = allowPolicy == RNSDestination.ALLOW_LIST
                 ? RequestPolicy.ALLOW_LIST : RequestPolicy.ALLOW_ALL;
 
-        destination.registerRequestHandler(path, (Request req) -> {
+        ResponseGenerator generator = req -> {
             try {
-                Object decodedData = MsgPackHelper.unpack(req.getData());
                 RNSIdentity remoteId = req.getRemoteIdentity() != null
                         ? new IdentityAdapter(req.getRemoteIdentity()) : null;
                 double requestedAt = req.getRequestedAt().toEpochMilli() / 1000.0;
-                Object result = handler.handle(req.getPath(), decodedData,
-                        req.getRequestId(), remoteId, requestedAt);
-                return MsgPackHelper.pack(result);
+                Object result = handler.handle(req.getPath(), req.getDataObject(),
+                        req.getRequestId(), req.getLinkId(), remoteId, requestedAt);
+                return result != null ? Response.ofValue(result) : null;
             } catch (Exception e) {
+                RNS.log("Could not answer request for " + req.getPath() + ": " + e, RNS.LOG_ERROR);
                 return null;
             }
-        }, policy, allowedList);
+        };
+        destination.registerRequestHandler(path, generator, policy, allowedList, true);
     }
 
     @Override

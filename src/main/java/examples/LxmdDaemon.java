@@ -30,6 +30,7 @@ package examples;
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+import io.lxmf.LXMF;
 import io.lxmf.LXMessage;
 import io.lxmf.LXMRouter;
 import io.lxmf.rns.RNS;
@@ -46,6 +47,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.stream.Stream;
 
 /**
  * LXM Daemon — Java equivalent of the Python {@code lxmd.py} utility.
@@ -69,19 +71,30 @@ import java.util.concurrent.*;
  *   -v, --verbose         increase log verbosity (repeatable)
  *   -q, --quiet           decrease log verbosity (repeatable)
  *   -s, --service         log to file instead of stdout
+ *   --status              display the status of a propagation node
+ *   --peers               display the peers of a propagation node
+ *   --sync HASH           make a propagation node sync with this peer
+ *   -b HASH, --break HASH make a propagation node break peering with this peer
+ *   -r HASH, --remote HASH  propagation node to query or control, by default the one of this config
+ *   --identity PATH       identity for remote requests, by default the one of this config
+ *   --timeout SECONDS     timeout for remote requests
  *   --exampleconfig       print example config to stdout and exit
+ *   --version             print the version and exit
  * </pre>
  */
 public class LxmdDaemon {
 
     private static final int DEFERRED_JOBS_DELAY_S = 10;
     private static final int JOBS_INTERVAL_S       = 5;
+    private static final int REMOTE_STOP_TIMEOUT_MS = 2000;
 
     // ── Active configuration keys ─────────────────────────────────────────────
     private static final String CFG_DISPLAY_NAME                     = "displayName";
     private static final String CFG_PEER_ANNOUNCE_AT_START           = "peerAnnounceAtStart";
     private static final String CFG_PEER_ANNOUNCE_INTERVAL           = "peerAnnounceInterval";
     private static final String CFG_DELIVERY_TRANSFER_MAX_SIZE       = "deliveryTransferMaxSize";
+    private static final String CFG_PEER_STAMP_COST                  = "peerStampCost";
+    private static final String CFG_LOG_LEVEL                        = "logLevel";
     private static final String CFG_ON_INBOUND                       = "onInbound";
     private static final String CFG_ENABLE_PROPAGATION_NODE          = "enablePropagationNode";
     private static final String CFG_NODE_NAME                        = "nodeName";
@@ -95,6 +108,10 @@ public class LxmdDaemon {
     private static final String CFG_PROPAGATION_SYNC_MAX_SIZE        = "propagationSyncMaxSize";
     private static final String CFG_PROPAGATION_STAMP_COST           = "propagationStampCost";
     private static final String CFG_PROPAGATION_STAMP_FLEXIBILITY    = "propagationStampFlexibility";
+    private static final String CFG_PROPAGATION_STAMP_THROTTLE       = "propagationStampThrottle";
+    private static final String CFG_SEQUENTIAL_VALIDATION            = "sequentialValidation";
+    private static final String CFG_STATIC_BYPASS_SEQUENTIAL         = "staticBypassSequential";
+    private static final String CFG_MAX_INBOUND_SYNCS                = "maxInboundSyncs";
     private static final String CFG_PEERING_COST                     = "peeringCost";
     private static final String CFG_REMOTE_PEERING_COST_MAX          = "remotePeeringCostMax";
     private static final String CFG_PRIORITISED_DESTINATIONS         = "prioritisedDestinations";
@@ -131,6 +148,13 @@ public class LxmdDaemon {
         int     quietness    = 0;
         boolean service      = false;
         boolean exampleCfg   = false;
+        boolean status       = false;
+        boolean peers        = false;
+        String  sync         = null;
+        String  unpeer       = null;
+        String  remote       = null;
+        String  identityFile = null;
+        double  timeout      = 0;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -146,7 +170,19 @@ public class LxmdDaemon {
                 case "--quiet":        quietness++;              break;
                 case "-s":
                 case "--service":      service      = true;      break;
+                case "--status":       status       = true;      break;
+                case "--peers":        peers        = true;      break;
+                case "--sync":         sync         = args[++i]; break;
+                case "-b":
+                case "--break":        unpeer       = args[++i]; break;
+                case "-r":
+                case "--remote":       remote       = args[++i]; break;
+                case "--identity":     identityFile = args[++i]; break;
+                case "--timeout":      timeout      = Double.parseDouble(args[++i]); break;
                 case "--exampleconfig": exampleCfg  = true;      break;
+                case "--version":
+                    System.out.println("lxmd (Java) " + LXMF.VERSION);
+                    return;
                 default:
                     System.err.println("Unknown argument: " + args[i]);
                     printUsage();
@@ -159,7 +195,99 @@ public class LxmdDaemon {
             return;
         }
 
+        if (status || peers || sync != null || unpeer != null) {
+            // Keep the log out of the output, and only show warnings by default
+            PrintStream out = System.out;
+            System.setOut(System.err);
+            setLogLevel(2 + verbosity - quietness);
+            int exitCode = 0;
+            try {
+                out.println(remoteCommand(configDir, rnsConfigDir, status, peers, sync, unpeer, remote, identityFile, timeout));
+            } catch (LxmdControl.Failure e) {
+                System.err.println(e.getMessage());
+                exitCode = e.exitCode;
+            }
+            out.flush();
+            // The shutdown hooks could block like stop(), and there is no state to save
+            Runtime.getRuntime().halt(exitCode);
+        }
+
         programSetup(configDir, rnsConfigDir, runPn, onInbound, verbosity, quietness, service);
+    }
+
+    // ── Remote commands ───────────────────────────────────────────────────────
+
+    private static String remoteCommand(String configDir, String rnsConfigDir, boolean status, boolean peers,
+                                        String sync, String unpeer, String remote, String identityFile,
+                                        double timeout) throws Exception {
+        boolean query  = status || peers;
+        byte[] target  = query ? null : LxmdControl.parseHash(sync != null ? sync : unpeer, "peer");
+        byte[] node    = remote != null ? LxmdControl.parseHash(remote, "remote") : null;
+        if (timeout <= 0) timeout = query ? 5 : 10;
+
+        if (identityFile == null) {
+            if (configDir == null) configDir = defaultConfigDir();
+            if (!Files.isDirectory(Paths.get(configDir)))
+                throw new LxmdControl.Failure(LxmdControl.EXIT_NO_CONFIG, "Configuration directory " + configDir + " does not exist");
+            identityFile = configDir + "/identity";
+        }
+        if (!Files.isRegularFile(Paths.get(identityFile)))
+            throw new LxmdControl.Failure(LxmdControl.EXIT_NO_IDENTITY, "Identity file " + identityFile + " not found");
+        Identity nativeIdentity = Identity.fromFile(Paths.get(identityFile));
+        if (nativeIdentity == null)
+            throw new LxmdControl.Failure(4, "Could not load the identity from " + identityFile);
+        RNSIdentity own = new IdentityAdapter(nativeIdentity);
+
+        // A running node locks its Reticulum directory, so work on a copy of the configuration
+        Path tempDir   = Files.createTempDirectory("lxmd");
+        Path rnsConfig = Paths.get(rnsConfigDir(rnsConfigDir), "config.yml");
+        if (Files.isRegularFile(rnsConfig)) Files.copy(rnsConfig, tempDir.resolve("config.yml"));
+        Reticulum reticulum = startReticulum(tempDir.toString());
+        try {
+            return sendCommand(own, LxmdControl.resolveNode(node, own), status, peers, sync != null, target, timeout);
+        } finally {
+            // Stopping blocks as long as a connection to a shared instance is being retried
+            Thread stop = new Thread(reticulum::stop);
+            stop.setDaemon(true);
+            stop.start();
+            stop.join(REMOTE_STOP_TIMEOUT_MS);
+            try (Stream<Path> files = Files.walk(tempDir)) {
+                files.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+            }
+        }
+    }
+
+    private static String sendCommand(RNSIdentity own, RNSIdentity nodeIdentity, boolean status, boolean peers,
+                                      boolean sync, byte[] target, double timeout) throws LxmdControl.Failure {
+        if (status || peers) {
+            Object stats = LxmdControl.request(own, nodeIdentity, LXMRouter.STATS_GET_PATH, null, timeout, "Getting lxmd statistics");
+            if (!(stats instanceof Map))
+                throw new LxmdControl.Failure(LxmdControl.EXIT_INVALID_DATA, "Unexpected response: " + stats);
+            return LxmdControl.formatStatus((Map<?, ?>) stats, status, peers, System.currentTimeMillis() / 1000.0);
+        }
+        if (sync) {
+            LxmdControl.request(own, nodeIdentity, LXMRouter.SYNC_REQUEST_PATH, target, timeout, "Requesting lxmd peer sync");
+            return "Sync requested for peer " + RNS.prettyhexrep(target);
+        }
+        LxmdControl.request(own, nodeIdentity, LXMRouter.UNPEER_REQUEST_PATH, target, timeout, "Requesting lxmd peering break");
+        return "Broke peering with " + RNS.prettyhexrep(target);
+    }
+
+    private static String defaultConfigDir() {
+        Path etcLxmd = Paths.get("/etc/lxmd");
+        return Files.isDirectory(etcLxmd) && Files.isRegularFile(etcLxmd.resolve("config.properties"))
+                ? etcLxmd.toString()
+                : Paths.get(System.getProperty("user.home"), ".lxmd").toString();
+    }
+
+    private static String rnsConfigDir(String configured) {
+        return configured != null ? configured : System.getProperty("user.home") + "/.reticulum";
+    }
+
+    private static Reticulum startReticulum(String directory) throws Exception {
+        Reticulum reticulum = new Reticulum(directory);
+        RNS.initialize(new ReticulumProvider(Transport.start(reticulum)));
+        return reticulum;
     }
 
     // ── Daemon setup ──────────────────────────────────────────────────────────
@@ -168,14 +296,7 @@ public class LxmdDaemon {
                                       String onInbound, int verbosity, int quietness,
                                       boolean service) throws Exception {
         // Resolve config directory
-        if (configDir == null) {
-            String home = System.getProperty("user.home");
-            Path etcLxmd  = Paths.get("/etc/lxmd");
-            Path homeLxmd = Paths.get(home, ".lxmd");
-            configDir = Files.isDirectory(etcLxmd) && Files.isRegularFile(etcLxmd.resolve("config.properties"))
-                    ? etcLxmd.toString()
-                    : homeLxmd.toString();
-        }
+        if (configDir == null) configDir = defaultConfigDir();
 
         configFilePath = configDir + "/config.properties";
         ignoredPath    = configDir + "/ignored";
@@ -205,12 +326,17 @@ public class LxmdDaemon {
         applyConfig(rawConfig);
         if (onInbound != null) config.put(CFG_ON_INBOUND, onInbound);
 
+        if (service) {
+            // Redirect before logging starts, since the console appender keeps the stream it finds
+            PrintStream log = new PrintStream(new FileOutputStream(configDir + "/logfile", true), true, "UTF-8");
+            System.setOut(log);
+            System.setErr(log);
+        }
+        setLogLevel((Integer) config.get(CFG_LOG_LEVEL) + verbosity - quietness);
+
         // Start Reticulum
         System.out.println("Substantiating Reticulum...");
-        Reticulum reticulum = new Reticulum(rnsConfigDir != null ? rnsConfigDir
-                : System.getProperty("user.home") + "/.reticulum");
-        Transport transport = Transport.start(reticulum);
-        RNS.initialize(new ReticulumProvider(transport));
+        startReticulum(rnsConfigDir(rnsConfigDir));
 
         // Load or create primary identity
         Path idPath = Paths.get(identityPath);
@@ -235,13 +361,17 @@ public class LxmdDaemon {
                 .autopeer(       (Boolean) config.get(CFG_AUTOPEER))
                 .autopeerMaxdepth((Integer) config.get(CFG_AUTOPEER_MAXDEPTH))
                 .propagationLimit((Integer) config.get(CFG_PROPAGATION_TRANSFER_MAX_SIZE))
-                .propagationCost((Integer) config.get(CFG_PROPAGATION_STAMP_COST))
-                .propagationCostFlexibility((Integer) config.get(CFG_PROPAGATION_STAMP_FLEXIBILITY))
-                .peeringCost(    (Integer) config.get(CFG_PEERING_COST))
-                .maxPeeringCost( (Integer) config.get(CFG_REMOTE_PEERING_COST_MAX))
+                .propagationCost((Double) config.get(CFG_PROPAGATION_STAMP_COST))
+                .propagationCostFlexibility((Double) config.get(CFG_PROPAGATION_STAMP_FLEXIBILITY))
+                .peeringCost(    (Double) config.get(CFG_PEERING_COST))
+                .maxPeeringCost( (Double) config.get(CFG_REMOTE_PEERING_COST_MAX))
                 .syncLimit(      (Integer) config.get(CFG_PROPAGATION_SYNC_MAX_SIZE))
                 .deliveryLimit(  (Integer) config.get(CFG_DELIVERY_TRANSFER_MAX_SIZE))
                 .fromStaticOnly( (Boolean) config.get(CFG_FROM_STATIC_ONLY))
+                .maxInboundSyncs((Integer) config.get(CFG_MAX_INBOUND_SYNCS))
+                .sequentialValidation((Boolean) config.get(CFG_SEQUENTIAL_VALIDATION))
+                .staticSequential(!(Boolean) config.get(CFG_STATIC_BYPASS_SEQUENTIAL))
+                .stampThrottle(  (Long)    config.get(CFG_PROPAGATION_STAMP_THROTTLE))
                 .name(           (String)  config.get(CFG_NODE_NAME));
 
         @SuppressWarnings("unchecked")
@@ -265,7 +395,7 @@ public class LxmdDaemon {
         lxmfDestination = messageRouter.registerDeliveryIdentity(
                 identity,
                 (String) config.get(CFG_DISPLAY_NAME),
-                null);
+                (Double) config.get(CFG_PEER_STAMP_COST));
         System.out.println("LXMF Router ready to receive on " + RNS.prettyhexrep(lxmfDestination.getHash()));
 
         // Configure authentication
@@ -316,6 +446,21 @@ public class LxmdDaemon {
         }
     }
 
+    /** Apply a Reticulum log level, from 0 (critical) to 7 (extreme). */
+    private static void setLogLevel(int level) {
+        String name = level <= 0 ? "FATAL" : level == 1 ? "ERROR" : level == 2 ? "WARN"
+                    : level <= 5 ? "INFO" : level == 6 ? "DEBUG" : "TRACE";
+        try {
+            // Log4j is only a runtime dependency
+            Class<?> levelClass = Class.forName("org.apache.logging.log4j.Level");
+            Object logLevel     = levelClass.getMethod("valueOf", String.class).invoke(null, name);
+            Class.forName("org.apache.logging.log4j.core.config.Configurator")
+                    .getMethod("setRootLevel", levelClass).invoke(null, logLevel);
+        } catch (ReflectiveOperationException e) {
+            System.err.println("Could not set the log level: " + e);
+        }
+    }
+
     // ── Delivery callback ─────────────────────────────────────────────────────
 
     private static void lxmfDelivery(LXMessage lxm) {
@@ -351,9 +496,10 @@ public class LxmdDaemon {
             System.out.println("Sending announce for LXMF delivery destination");
             messageRouter.announce(lxmfDestination.getHash(), null);
         }
-        // Propagation node announces itself during enablePropagation(); no separate call needed here.
-        // If node_announce_at_start is also desired for periodic jobs, the LXMRouter.announcePropagationNode()
-        // method would need to be made public.
+        if (messageRouter.isPropagationNode() && (Boolean) config.get(CFG_NODE_ANNOUNCE_AT_START)) {
+            System.out.println("Sending announce for LXMF Propagation Node");
+            messageRouter.announcePropagationNode();
+        }
 
         lastPeerAnnounce = System.currentTimeMillis() / 1000L;
         lastNodeAnnounce = System.currentTimeMillis() / 1000L;
@@ -375,9 +521,12 @@ public class LxmdDaemon {
                     lastPeerAnnounce = now;
                 }
 
-                // Periodic propagation node announce: LXMRouter.announcePropagationNode() is currently
-                // package-private. Expose it as a public method on LXMRouter if periodic re-announcement
-                // is required beyond the automatic announce triggered by enablePropagation().
+                Long nodeInterval = (Long) config.get(CFG_NODE_ANNOUNCE_INTERVAL);
+                if (messageRouter.isPropagationNode() && nodeInterval != null && now > lastNodeAnnounce + nodeInterval) {
+                    System.out.println("Sending periodic announce for LXMF Propagation Node");
+                    messageRouter.announcePropagationNode();
+                    lastNodeAnnounce = now;
+                }
 
             } catch (Exception e) {
                 System.err.println("Error in periodic jobs: " + e.getMessage());
@@ -404,6 +553,9 @@ public class LxmdDaemon {
                 parseIntOrDefault(p, "lxmf.delivery_transfer_max_accepted_size", LXMRouter.DELIVERY_LIMIT), 1));
         config.put(CFG_ON_INBOUND,                p.getProperty("lxmf.on_inbound"));
 
+        config.put(CFG_PEER_STAMP_COST,           Math.max(parseDoubleOrDefault(p, "lxmf.stamp_cost", 12), 1));
+        config.put(CFG_LOG_LEVEL,                 parseIntOrDefault(p, "logging.loglevel", 3));
+
         // [propagation] section
         config.put(CFG_ENABLE_PROPAGATION_NODE,   Boolean.parseBoolean(p.getProperty("propagation.enable_node", "false")));
         config.put(CFG_NODE_NAME,                 p.getProperty("propagation.node_name"));
@@ -420,14 +572,23 @@ public class LxmdDaemon {
         config.put(CFG_PROPAGATION_SYNC_MAX_SIZE, clampMinInt(
                 parseIntOrDefault(p, "propagation.propagation_sync_max_accepted_size", LXMRouter.SYNC_LIMIT), 1));
         config.put(CFG_PROPAGATION_STAMP_COST,    Math.max(
-                parseIntOrDefault(p, "propagation.propagation_stamp_cost_target", LXMRouter.PROPAGATION_COST),
+                parseDoubleOrDefault(p, "propagation.propagation_stamp_cost_target", LXMRouter.PROPAGATION_COST),
                 LXMRouter.PROPAGATION_COST_MIN));
         config.put(CFG_PROPAGATION_STAMP_FLEXIBILITY, Math.max(
-                parseIntOrDefault(p, "propagation.propagation_stamp_cost_flexibility", LXMRouter.PROPAGATION_COST_FLEX), 0));
+                parseDoubleOrDefault(p, "propagation.propagation_stamp_cost_flexibility", LXMRouter.PROPAGATION_COST_FLEX), 0));
+        config.put(CFG_PROPAGATION_STAMP_THROTTLE, Math.max(
+                (long) (parseDoubleOrDefault(p, "propagation.propagation_stamp_throttle", 0) * 60),
+                LXMRouter.PN_STAMP_THROTTLE));
+        config.put(CFG_SEQUENTIAL_VALIDATION,     Boolean.parseBoolean(
+                p.getProperty("propagation.sequential_pn_stamp_validation", "true")));
+        config.put(CFG_STATIC_BYPASS_SEQUENTIAL,  Boolean.parseBoolean(
+                p.getProperty("propagation.static_peers_bypass_sequential", "true")));
+        config.put(CFG_MAX_INBOUND_SYNCS,         clampMinInt(
+                parseIntOrDefault(p, "propagation.max_inbound_syncs", LXMRouter.MAX_INBOUND_SYNCS), 1));
         config.put(CFG_PEERING_COST,              Math.max(
-                parseIntOrDefault(p, "propagation.peering_cost", LXMRouter.PEERING_COST), 0));
+                parseDoubleOrDefault(p, "propagation.peering_cost", LXMRouter.PEERING_COST), 0));
         config.put(CFG_REMOTE_PEERING_COST_MAX,   Math.max(
-                parseIntOrDefault(p, "propagation.remote_peering_cost_max", LXMRouter.MAX_PEERING_COST), 0));
+                parseDoubleOrDefault(p, "propagation.remote_peering_cost_max", LXMRouter.MAX_PEERING_COST), 0));
         config.put(CFG_FROM_STATIC_ONLY,          Boolean.parseBoolean(p.getProperty("propagation.from_static_only", "false")));
         String maxPeersStr = p.getProperty("propagation.max_peers");
         config.put(CFG_MAX_PEERS,                 maxPeersStr != null ? Integer.parseInt(maxPeersStr) : LXMRouter.MAX_PEERS);
@@ -495,7 +656,7 @@ public class LxmdDaemon {
         return result;
     }
 
-    private static byte[] hexToBytes(String hex) {
+    static byte[] hexToBytes(String hex) {
         int len = hex.length();
         byte[] data = new byte[len / 2];
         for (int i = 0; i < len; i += 2) {
@@ -551,17 +712,21 @@ public class LxmdDaemon {
             "# Maximum accepted size per propagation node sync, in kilobytes\n" +
             "# propagation.propagation_sync_max_accepted_size = 10240\n" +
             "\n" +
+            "# Stamp and peering costs may be fractional, for example 22.5\n" +
             "# Target stamp cost required to deliver messages via this node\n" +
-            "# propagation.propagation_stamp_cost_target = 16\n" +
+            "# propagation.propagation_stamp_cost_target = 22.5\n" +
             "\n" +
             "# Stamp cost flexibility (accept lower cost from other nodes, not direct clients)\n" +
-            "# propagation.propagation_stamp_cost_flexibility = 3\n" +
+            "# propagation.propagation_stamp_cost_flexibility = 3.0\n" +
+            "\n" +
+            "# Minutes to refuse syncs from a node that delivered invalid stamps (minimum and default: 5)\n" +
+            "# propagation.propagation_stamp_throttle = 5\n" +
             "\n" +
             "# Peering cost required for a remote node to peer with this node\n" +
-            "# propagation.peering_cost = 18\n" +
+            "# propagation.peering_cost = 23.2\n" +
             "\n" +
             "# Maximum remote peering cost this node will accept when auto-peering\n" +
-            "# propagation.remote_peering_cost_max = 26\n" +
+            "# propagation.remote_peering_cost_max = 31.5\n" +
             "\n" +
             "# Destinations to prioritise in the message store (comma-separated hashes)\n" +
             "# propagation.prioritise_destinations = 41d20c727598a3fbbdf9106133a3a0ed\n" +
@@ -574,6 +739,15 @@ public class LxmdDaemon {
             "\n" +
             "# Only accept incoming propagation from configured static peers\n" +
             "# propagation.from_static_only = false\n" +
+            "\n" +
+            "# Validate the stamps of one sync at a time. Nodes that offer messages meanwhile retry later.\n" +
+            "# propagation.sequential_pn_stamp_validation = true\n" +
+            "\n" +
+            "# Exempt static peers from sequential validation and from max_inbound_syncs\n" +
+            "# propagation.static_peers_bypass_sequential = true\n" +
+            "\n" +
+            "# Number of syncs received at the same time. Consider 1 on slow systems.\n" +
+            "# propagation.max_inbound_syncs = 3\n" +
             "\n" +
             "# Require authentication for message sync.\n" +
             "# Allowed identity hashes are loaded from <configdir>/allowed (one hash per line).\n" +
@@ -590,18 +764,28 @@ public class LxmdDaemon {
             "# Periodic announce interval for the delivery destination, in minutes\n" +
             "# lxmf.announce_interval = 360\n" +
             "\n" +
+            "# Stamp cost requested for incoming messages (default: 12)\n" +
+            "# lxmf.stamp_cost = 12\n" +
+            "\n" +
             "# Maximum accepted unpacked size for directly received messages, in kilobytes\n" +
             "lxmf.delivery_transfer_max_accepted_size = 1000\n" +
             "\n" +
             "# External program to run when a message is received.\n" +
             "# The program receives the full path to the saved message file as its argument.\n" +
             "# Example: the line below deletes the message immediately after receipt.\n" +
-            "# lxmf.on_inbound = rm\n";
+            "# lxmf.on_inbound = rm\n" +
+            "\n" +
+            "# ─── [logging] ───────────────────────────────────────────────────────────────\n" +
+            "\n" +
+            "# 0: critical, 1: errors, 2: warnings, 3: notices, 4: info, 5: verbose, 6: debug, 7: extreme\n" +
+            "logging.loglevel = 4\n";
     }
 
     // ── Help ──────────────────────────────────────────────────────────────────
 
     private static void printUsage() {
-        System.err.println("Usage: LxmdDaemon [--config DIR] [--rnsconfig DIR] [-p] [-i PATH] [-v] [-q] [-s] [--exampleconfig]");
+        System.err.println("Usage: LxmdDaemon [--config DIR] [--rnsconfig DIR] [-p] [-i PATH] [-v] [-q] [-s]\n"
+            + "                  [--status] [--peers] [--sync HASH] [--break HASH] [--remote HASH] [--identity PATH] [--timeout SECONDS]\n"
+            + "                  [--exampleconfig] [--version]");
     }
 }

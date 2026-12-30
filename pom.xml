@@ -128,6 +128,8 @@
             <goals><goal>shade</goal></goals>
             <configuration>
               <shadedArtifactAttached>true</shadedArtifactAttached>
+              <!-- Otherwise the library is published without its dependencies -->
+              <createDependencyReducedPom>false</createDependencyReducedPom>
               <shadedClassifierName>lxmd</shadedClassifierName>
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">

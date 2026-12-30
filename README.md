@@ -35,7 +35,7 @@ Add via [JitPack](https://jitpack.io):
     <dependency>
         <groupId>com.github.jschulthess</groupId>
         <artifactId>lightweight-extensible-message-format</artifactId>
-        <version>1.3.2</version>
+        <version>1.3.2.1</version>
     </dependency>
 </dependencies>
 ```
